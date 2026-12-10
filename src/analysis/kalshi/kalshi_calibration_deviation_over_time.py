@@ -88,35 +88,29 @@ class KalshiCalibrationDeviationOverTimeAnalysis(Analysis):
 
         # Calculate week boundaries
         week_dates = pd.date_range(start=min_date, end=max_date, freq="W")
+        df = df.sort_values("created_time", kind="stable")
+        week_ends = df["created_time"].searchsorted(week_dates, side="right")
+        price_codes, prices = pd.factorize(df["price"], sort=True)
+        prices = prices.to_numpy(dtype=float)
+        won = df["won"].to_numpy()
+        totals = np.zeros(len(prices), dtype=np.int64)
+        wins = np.zeros_like(totals)
 
         dates = []
         deviations = []
 
-        for end_date in week_dates:
-            # Get ALL trades from start up to this week (cumulative)
-            cumulative_df = df[df["created_time"] <= end_date]
-
-            # Aggregate by price across all historical trades
-            agg = (
-                cumulative_df.groupby("price")
-                .agg(
-                    total=("won", "count"),
-                    wins=("won", "sum"),
-                )
-                .reset_index()
-            )
-
-            # Skip if not enough cumulative data yet
-            if agg["total"].sum() < 1000:
+        start = 0
+        for end_date, end in zip(week_dates, week_ends):
+            codes = price_codes[start:end]
+            totals += np.bincount(codes, minlength=len(prices))
+            wins += np.bincount(codes[won[start:end]], minlength=len(prices))
+            start = end
+            if end < 1000:
                 continue
 
-            # Calculate cumulative win rates
-            prices = agg["price"].values.astype(float)
-            win_rates = 100.0 * agg["wins"].values / agg["total"].values
-
-            # Calculate mean absolute deviation from perfect calibration
-            absolute_deviations = np.abs(win_rates - prices)
-            mean_deviation = np.mean(absolute_deviations)
+            observed = totals > 0
+            win_rates = 100.0 * wins[observed] / totals[observed]
+            mean_deviation = np.mean(np.abs(win_rates - prices[observed]))
 
             dates.append(end_date)
             deviations.append(mean_deviation)
