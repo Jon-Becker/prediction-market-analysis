@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Optional
 
 from dateutil.parser import isoparse
@@ -7,6 +8,10 @@ from dateutil.parser import isoparse
 
 def parse_datetime(val: str) -> datetime:
     return isoparse(val)
+
+
+def _dollars_to_cents(val: str) -> int:
+    return int((Decimal(str(val)) * 100).to_integral_value(rounding=ROUND_HALF_UP))
 
 
 @dataclass
@@ -25,7 +30,7 @@ class Trade:
             """Converts string dollar values like '0.5600' to integer cents (56)."""
             if not val:
                 return 0
-            return int(float(val) * 100)
+            return _dollars_to_cents(val)
 
         def parse_float_string_to_int(val: Optional[str]) -> int:
             """Converts string float values like '10.00' to integers (10)."""
@@ -78,7 +83,7 @@ class Market:
             """Converts string dollar values like '0.5600' to integer cents (56)."""
             if not val:
                 return None
-            return int(float(val) * 100)
+            return _dollars_to_cents(val)
 
         def parse_float_string_to_int(val: Optional[str]) -> int:
             """Converts string float values like '10.00' to integers (10)."""
