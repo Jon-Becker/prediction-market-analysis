@@ -250,6 +250,7 @@ class PolymarketLegacyTradesIndexer(Indexer):
         total_chunks = len(ranges)
         pbar = tqdm(total=total_chunks, desc="Backfilling Legacy", unit=" chunks")
         last_block_processed = from_block
+        interrupted = False
 
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=self._max_workers) as executor:
@@ -298,6 +299,7 @@ class PolymarketLegacyTradesIndexer(Indexer):
                     CURSOR_FILE.write_text(str(last_block_processed))
 
         except KeyboardInterrupt:
+            interrupted = True
             print("\nInterrupted. Progress saved.")
         finally:
             pbar.close()
@@ -306,7 +308,7 @@ class PolymarketLegacyTradesIndexer(Indexer):
         if all_trades:
             save_batch(all_trades)
 
-        if CURSOR_FILE.exists():
+        if not interrupted and CURSOR_FILE.exists():
             CURSOR_FILE.unlink()
 
         print(f"\nFPMM backfill complete: {total_saved} trades saved")

@@ -81,3 +81,51 @@ def test_interrupt_then_resume_completes(isolated_dirs):
 
     # Cursor should be cleaned up after successful completion
     assert not cursor_file.exists(), "Cursor file should be deleted after successful completion"
+
+
+def test_fpmm_interrupt_then_resume_preserves_and_cleans_cursor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """PolymarketLegacyTradesIndexer should preserve its cursor on Ctrl+C and remove it on completion."""
+    import src.indexers.polymarket.fpmm_trades as fpmm_mod
+    from src.indexers.polymarket.fpmm_trades import PolymarketLegacyTradesIndexer
+
+    data_dir = tmp_path / "fpmm_trades"
+    cursor_file = tmp_path / ".fpmm_backfill_block_cursor"
+
+    monkeypatch.setattr(fpmm_mod, "DATA_DIR", data_dir)
+    monkeypatch.setattr(fpmm_mod, "CURSOR_FILE", cursor_file)
+
+    class FakeFpmmClient:
+        def get_block_number(self) -> int:
+            return 5000
+
+    requested_run1: list[tuple[int, int]] = []
+
+    def fake_fetch_run1(self, client, from_block: int, to_block: int):
+        if from_block >= 3000:
+            raise KeyboardInterrupt
+        requested_run1.append((from_block, to_block))
+        return [], from_block, to_block
+
+    with patch("src.indexers.polymarket.fpmm_trades.PolygonClient", return_value=FakeFpmmClient()):
+        with patch.object(PolymarketLegacyTradesIndexer, "_fetch_chunk", fake_fetch_run1):
+            indexer1 = PolymarketLegacyTradesIndexer(from_block=1000, to_block=5000, chunk_size=1000, max_workers=1)
+            indexer1.run()
+
+    assert cursor_file.exists(), "FPMM cursor file should survive Ctrl+C"
+    saved_block = int(cursor_file.read_text().strip())
+    assert saved_block == 2999
+
+    requested_run2: list[tuple[int, int]] = []
+
+    def fake_fetch_run2(self, client, from_block: int, to_block: int):
+        requested_run2.append((from_block, to_block))
+        return [], from_block, to_block
+
+    with patch("src.indexers.polymarket.fpmm_trades.PolygonClient", return_value=FakeFpmmClient()):
+        with patch.object(PolymarketLegacyTradesIndexer, "_fetch_chunk", fake_fetch_run2):
+            indexer2 = PolymarketLegacyTradesIndexer(to_block=5000, chunk_size=1000, max_workers=1)
+            indexer2.run()
+
+    first_requested = min(start for start, _ in requested_run2)
+    assert first_requested == saved_block
+    assert not cursor_file.exists(), "FPMM cursor file should be deleted after successful completion"
