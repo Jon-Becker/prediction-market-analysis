@@ -41,7 +41,7 @@ class PolymarketBlocksIndexer(Indexer):
 
     def _interpolate_timestamps(self, sampled: list[tuple[int, int]], start_block: int, end_block: int) -> list[dict]:
         """Interpolate timestamps for all blocks between sampled points."""
-        sampled_sorted = sorted(sampled, key=lambda x: x[0])
+        sampled_sorted = sorted(dict(sampled).items(), key=lambda x: x[0])
         records = []
 
         for i in range(len(sampled_sorted) - 1):
@@ -49,6 +49,8 @@ class PolymarketBlocksIndexer(Indexer):
             block_b, ts_b = sampled_sorted[i + 1]
 
             block_diff = block_b - block_a
+            if block_diff <= 0:
+                continue
             ts_diff = ts_b - ts_a
 
             for block in range(block_a, block_b):
@@ -103,7 +105,7 @@ class PolymarketBlocksIndexer(Indexer):
         # Start from the next bucket boundary
         start_block = last_indexed
         if start_block == 0:
-            start_block = (latest_block // BUCKET_SIZE) * BUCKET_SIZE - BUCKET_SIZE * 10
+            start_block = max(0, (latest_block // BUCKET_SIZE) * BUCKET_SIZE - BUCKET_SIZE * 10)
 
         blocks_remaining = latest_block - start_block
         print(f"Blocks to fetch: {blocks_remaining:,}")
@@ -126,7 +128,7 @@ class PolymarketBlocksIndexer(Indexer):
                 f"\nFetching {len(sampled_blocks):,} samples for blocks {current_bucket_start:,} to {bucket_end - 1:,}"
             )
 
-            sampled_timestamps = []
+            sampled_by_block: dict[int, int] = {}
             with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
                 futures = {executor.submit(self._fetch_timestamp, client, block): block for block in sampled_blocks}
 
@@ -136,10 +138,18 @@ class PolymarketBlocksIndexer(Indexer):
                     desc="Fetching samples",
                 ):
                     result = future.result()
-                    if result:
-                        sampled_timestamps.append(result)
+                    if result is not None:
+                        block_num, ts = result
+                        sampled_by_block[block_num] = ts
 
-            if sampled_timestamps:
+            missing_blocks = [b for b in sampled_blocks if b not in sampled_by_block]
+            if missing_blocks:
+                print(
+                    f"Warning: skipping bucket {current_bucket_start:,}-{bucket_end - 1:,} "
+                    f"due to {len(missing_blocks)}/{len(sampled_blocks)} failed block samples"
+                )
+            else:
+                sampled_timestamps = [(b, sampled_by_block[b]) for b in sampled_blocks]
                 records = self._interpolate_timestamps(sampled_timestamps, current_bucket_start, bucket_end)
                 self._save_bucket(records, current_bucket_start, bucket_end)
 
@@ -148,10 +158,12 @@ class PolymarketBlocksIndexer(Indexer):
         print("\nIndexing complete")
 
     def _save_bucket(self, records: list[dict], start_block: int, end_block: int) -> None:
-        """Save a bucket of records to a parquet file."""
+        """Save a bucket of records to a parquet file atomically."""
         df = pd.DataFrame(records)
         df = df.sort_values("block_number").reset_index(drop=True)
 
         output_path = BLOCKS_DIR / f"blocks_{start_block}_{end_block}.parquet"
-        df.to_parquet(output_path, index=False)
+        tmp_path = BLOCKS_DIR / f".blocks_{start_block}_{end_block}.parquet.tmp"
+        df.to_parquet(tmp_path, index=False)
+        os.replace(tmp_path, output_path)
         print(f"Saved {len(df)} blocks to {output_path.name}")

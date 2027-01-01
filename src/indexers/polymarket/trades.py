@@ -37,6 +37,28 @@ class PolymarketTradesIndexer(Indexer):
         self._to_block = to_block
         self._chunk_size = chunk_size
 
+    def _get_trades_with_split(
+        self,
+        client: PolygonClient,
+        from_block: int,
+        to_block: int,
+        contract_address: str,
+    ) -> list:
+        """Fetch trades for a block range, bisecting if the RPC rejects the range as too large."""
+        try:
+            return client.get_trades(
+                from_block=from_block,
+                to_block=to_block,
+                contract_address=contract_address,
+            )
+        except Exception as e:
+            if "too large" in str(e).lower() and from_block < to_block:
+                mid = (from_block + to_block) // 2
+                return self._get_trades_with_split(
+                    client, from_block, mid, contract_address
+                ) + self._get_trades_with_split(client, mid + 1, to_block, contract_address)
+            raise
+
     def run(self) -> None:
         """Backfill all Polymarket trades from the Polygon blockchain.
 
@@ -120,7 +142,8 @@ class PolymarketTradesIndexer(Indexer):
 
                 # Fetch from both contracts for this block range
                 for contract_name, contract_address in contracts:
-                    trades = client.get_trades(
+                    trades = self._get_trades_with_split(
+                        client=client,
                         from_block=chunk_start,
                         to_block=chunk_end,
                         contract_address=contract_address,
