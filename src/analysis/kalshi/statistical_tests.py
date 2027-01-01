@@ -26,6 +26,57 @@ from src.common.analysis import Analysis, AnalysisOutput
 class StatisticalTestsAnalysis(Analysis):
     """Run comprehensive statistical tests for paper claims."""
 
+    _TRADE_SIZE_COLUMNS = [
+        "price_bin",
+        "taker_mean",
+        "maker_mean",
+        "taker_median",
+        "maker_median",
+        "ratio",
+        "u_statistic",
+        "p_value",
+        "effect_size_r",
+        "n_trades",
+        "maker_larger",
+    ]
+    _YES_NO_ASYMMETRY_COLUMNS = [
+        "price",
+        "yes_win_rate",
+        "no_win_rate",
+        "diff_pp",
+        "yes_ev",
+        "no_ev",
+        "ev_diff",
+        "z_statistic",
+        "p_value",
+        "yes_n",
+        "no_n",
+        "no_better",
+    ]
+    _CATEGORY_GAP_COLUMNS = [
+        "comparison",
+        "finance_mean",
+        "other_mean",
+        "diff_pp",
+        "t_statistic",
+        "p_value",
+        "cohens_d",
+        "finance_n",
+        "other_n",
+    ]
+    _MAKER_DIRECTION_COLUMNS = [
+        "price_range",
+        "yes_excess_pp",
+        "no_excess_pp",
+        "diff_pp",
+        "t_statistic",
+        "p_value",
+        "cohens_d",
+        "yes_n",
+        "no_n",
+        "no_better",
+    ]
+
     def __init__(
         self,
         trades_dir: Path | str | None = None,
@@ -42,52 +93,84 @@ class StatisticalTestsAnalysis(Analysis):
     def run(self) -> AnalysisOutput:
         """Execute the analysis and return outputs."""
         con = duckdb.connect()
+        try:
+            results: dict[str, Any] = {}
 
-        results: dict[str, Any] = {}
+            # Test 1: Trade Size by Role
+            price_bin_df = self._test_trade_size_by_role(con)
+            if price_bin_df.empty:
+                results["trade_size_consistency"] = {
+                    "bins_maker_larger": 0,
+                    "bins_total": 0,
+                    "bins_significant_p05": 0,
+                    "overall_ratio": float("nan"),
+                }
+            else:
+                n_maker_larger = price_bin_df["maker_larger"].sum()
+                n_significant = (price_bin_df["p_value"] < 0.05).sum()
+                results["trade_size_consistency"] = {
+                    "bins_maker_larger": int(n_maker_larger),
+                    "bins_total": len(price_bin_df),
+                    "bins_significant_p05": int(n_significant),
+                    "overall_ratio": float(price_bin_df["ratio"].mean()),
+                }
 
-        # Test 1: Trade Size by Role
-        price_bin_df = self._test_trade_size_by_role(con)
-        n_maker_larger = price_bin_df["maker_larger"].sum()
-        n_significant = (price_bin_df["p_value"] < 0.05).sum()
-        results["trade_size_consistency"] = {
-            "bins_maker_larger": int(n_maker_larger),
-            "bins_total": len(price_bin_df),
-            "bins_significant_p05": int(n_significant),
-            "overall_ratio": float(price_bin_df["ratio"].mean()),
-        }
+            # Test 2: YES/NO Asymmetry
+            asymmetry_df = self._test_yes_no_asymmetry(con)
+            if asymmetry_df.empty:
+                results["yes_no_asymmetry"] = {
+                    "prices_no_better": 0,
+                    "prices_total": 0,
+                    "prices_significant": 0,
+                    "avg_ev_diff": float("nan"),
+                }
+            else:
+                n_no_better = asymmetry_df["no_better"].sum()
+                n_significant = (asymmetry_df["p_value"] < 0.05).sum()
+                results["yes_no_asymmetry"] = {
+                    "prices_no_better": int(n_no_better),
+                    "prices_total": len(asymmetry_df),
+                    "prices_significant": int(n_significant),
+                    "avg_ev_diff": float(asymmetry_df["ev_diff"].mean()),
+                }
 
-        # Test 2: YES/NO Asymmetry
-        asymmetry_df = self._test_yes_no_asymmetry(con)
-        n_no_better = asymmetry_df["no_better"].sum()
-        n_significant = (asymmetry_df["p_value"] < 0.05).sum()
-        results["yes_no_asymmetry"] = {
-            "prices_no_better": int(n_no_better),
-            "prices_total": len(asymmetry_df),
-            "prices_significant": int(n_significant),
-            "avg_ev_diff": float(asymmetry_df["ev_diff"].mean()),
-        }
+            # Test 3: Category Comparisons
+            pairwise_df = self._test_category_gaps(con)
+            if pairwise_df.empty:
+                results["category_comparisons"] = {
+                    "all_significant_vs_finance": 0,
+                    "total_comparisons": 0,
+                    "max_cohens_d": float("nan"),
+                }
+            else:
+                results["category_comparisons"] = {
+                    "all_significant_vs_finance": int((pairwise_df["p_value"] < 0.05).sum()),
+                    "total_comparisons": len(pairwise_df),
+                    "max_cohens_d": float(pairwise_df["cohens_d"].abs().max()),
+                }
 
-        # Test 3: Category Comparisons
-        pairwise_df = self._test_category_gaps(con)
-        results["category_comparisons"] = {
-            "all_significant_vs_finance": int((pairwise_df["p_value"] < 0.05).sum()),
-            "total_comparisons": len(pairwise_df),
-            "max_cohens_d": float(pairwise_df["cohens_d"].abs().max()),
-        }
+            # Test 4: Trade Size -> Performance
+            regression_results = self._test_trade_size_performance(con)
+            results["trade_size_regression"] = regression_results
 
-        # Test 4: Trade Size -> Performance
-        regression_results = self._test_trade_size_performance(con)
-        results["trade_size_regression"] = regression_results
-
-        # Test 5: Maker Direction
-        direction_df = self._test_maker_direction(con)
-        n_no_better = direction_df["no_better"].sum()
-        n_significant = (direction_df["p_value"] < 0.05).sum()
-        results["maker_direction"] = {
-            "ranges_no_better": int(n_no_better),
-            "ranges_total": len(direction_df),
-            "ranges_significant": int(n_significant),
-        }
+            # Test 5: Maker Direction
+            direction_df = self._test_maker_direction(con)
+            if direction_df.empty:
+                results["maker_direction"] = {
+                    "ranges_no_better": 0,
+                    "ranges_total": 0,
+                    "ranges_significant": 0,
+                }
+            else:
+                n_no_better = direction_df["no_better"].sum()
+                n_significant = (direction_df["p_value"] < 0.05).sum()
+                results["maker_direction"] = {
+                    "ranges_no_better": int(n_no_better),
+                    "ranges_total": len(direction_df),
+                    "ranges_significant": int(n_significant),
+                }
+        finally:
+            con.close()
 
         # Build summary DataFrame
         summary_rows = []
@@ -132,27 +215,30 @@ class StatisticalTestsAnalysis(Analysis):
             # Mann-Whitney U test (non-parametric)
             u_stat, p_value = mannwhitneyu(maker_sizes, taker_sizes, alternative="greater")
 
-            # Effect size (rank-biserial correlation)
+            # Effect size (rank-biserial correlation: +1 when maker > taker, -1 when maker < taker)
             n1, n2 = len(maker_sizes), len(taker_sizes)
-            r_effect = 1 - (2 * u_stat) / (n1 * n2)
+            r_effect = (2 * u_stat) / (n1 * n2) - 1
+
+            taker_mean = float(np.mean(taker_sizes))
+            maker_mean = float(np.mean(maker_sizes))
 
             price_bin_results.append(
                 {
                     "price_bin": f"{(price_bin - 1) * 10 + 1}-{price_bin * 10}c",
-                    "taker_mean": np.mean(taker_sizes),
-                    "maker_mean": np.mean(maker_sizes),
-                    "taker_median": np.median(taker_sizes),
-                    "maker_median": np.median(maker_sizes),
-                    "ratio": np.mean(maker_sizes) / np.mean(taker_sizes),
+                    "taker_mean": taker_mean,
+                    "maker_mean": maker_mean,
+                    "taker_median": float(np.median(taker_sizes)),
+                    "maker_median": float(np.median(maker_sizes)),
+                    "ratio": maker_mean / taker_mean if taker_mean > 0 else float("nan"),
                     "u_statistic": u_stat,
                     "p_value": p_value,
                     "effect_size_r": r_effect,
                     "n_trades": len(subset),
-                    "maker_larger": np.mean(maker_sizes) > np.mean(taker_sizes),
+                    "maker_larger": maker_mean > taker_mean,
                 }
             )
 
-        return pd.DataFrame(price_bin_results)
+        return pd.DataFrame(price_bin_results, columns=self._TRADE_SIZE_COLUMNS)
 
     def _test_yes_no_asymmetry(self, con: duckdb.DuckDBPyConnection) -> pd.DataFrame:
         """Test 2: YES/NO asymmetry by price level."""
@@ -218,15 +304,18 @@ class StatisticalTestsAnalysis(Analysis):
             if len(yes_data) < 100 or len(no_data) < 100:
                 continue
 
-            # Weighted win rates
-            yes_win_rate = (yes_data["won"] * yes_data["contracts"]).sum() / yes_data["contracts"].sum()
-            no_win_rate = (no_data["won"] * no_data["contracts"]).sum() / no_data["contracts"].sum()
-
             # For significance: use contract-weighted proportions test
             yes_n = yes_data["contracts"].sum()
             no_n = no_data["contracts"].sum()
+            if yes_n <= 0 or no_n <= 0:
+                continue
+
             yes_wins = (yes_data["won"] * yes_data["contracts"]).sum()
             no_wins = (no_data["won"] * no_data["contracts"]).sum()
+
+            # Weighted win rates
+            yes_win_rate = yes_wins / yes_n
+            no_win_rate = no_wins / no_n
 
             # Two-proportion z-test
             p_pooled = (yes_wins + no_wins) / (yes_n + no_n)
@@ -255,7 +344,7 @@ class StatisticalTestsAnalysis(Analysis):
                 }
             )
 
-        return pd.DataFrame(asymmetry_results)
+        return pd.DataFrame(asymmetry_results, columns=self._YES_NO_ASYMMETRY_COLUMNS)
 
     def _test_category_gaps(self, con: duckdb.DuckDBPyConnection) -> pd.DataFrame:
         """Test 3: Category gap differences."""
@@ -283,6 +372,9 @@ class StatisticalTestsAnalysis(Analysis):
 
         # Pairwise comparisons: Finance vs others
         finance_data = category_trades[category_trades["group"] == "Finance"]["taker_excess"].values
+        if len(finance_data) < 100:
+            return pd.DataFrame(columns=self._CATEGORY_GAP_COLUMNS)
+
         pairwise_results = []
 
         # Get unique groups
@@ -314,7 +406,7 @@ class StatisticalTestsAnalysis(Analysis):
                 }
             )
 
-        df = pd.DataFrame(pairwise_results)
+        df = pd.DataFrame(pairwise_results, columns=self._CATEGORY_GAP_COLUMNS)
         return df.sort_values("diff_pp", ascending=False)
 
     def _test_trade_size_performance(self, con: duckdb.DuckDBPyConnection) -> dict[str, float]:
@@ -343,10 +435,12 @@ class StatisticalTestsAnalysis(Analysis):
         trade_perf["size_bin"] = pd.cut(trade_perf["log_size"], bins=20)
 
         # Sample for computational feasibility
-        sample = trade_perf.sample(n=min(1000000, len(trade_perf)), random_state=42)
-
-        pearson_r, pearson_p = pearsonr(sample["log_size"], sample["excess"])
-        spearman_r, spearman_p = spearmanr(sample["log_size"], sample["excess"])
+        if len(trade_perf) >= 2:
+            sample = trade_perf.sample(n=min(1000000, len(trade_perf)), random_state=42)
+            pearson_r, pearson_p = pearsonr(sample["log_size"], sample["excess"])
+            spearman_r, spearman_p = spearmanr(sample["log_size"], sample["excess"])
+        else:
+            pearson_r = pearson_p = spearman_r = spearman_p = float("nan")
 
         # Binned regression
         binned = (
@@ -357,24 +451,32 @@ class StatisticalTestsAnalysis(Analysis):
         binned.columns = ["size_bin", "mean_excess", "mean_log_size", "mean_size", "n"]
         binned = binned.dropna()
 
-        # Weighted linear regression on binned data
-        weights = np.sqrt(binned["n"])
-        coeffs = np.polyfit(binned["mean_log_size"], binned["mean_excess"], 1, w=weights)
-        slope, intercept = coeffs
+        if len(binned) < 2 or binned["mean_log_size"].nunique() < 2:
+            slope_pp_per_log10 = float("nan")
+            r_squared = float("nan")
+        else:
+            # Weighted linear regression on binned data.
+            # np.polyfit(..., w=w) minimizes sum((w_i * (y_i - y_hat_i))^2), so the
+            # objective residual weights are w_i^2 = n_i.
+            weights = np.sqrt(binned["n"])
+            coeffs = np.polyfit(binned["mean_log_size"], binned["mean_excess"], 1, w=weights)
+            slope, intercept = coeffs
+            slope_pp_per_log10 = float(slope * 100)
 
-        # R-squared
-        predicted = slope * binned["mean_log_size"] + intercept
-        ss_res = np.sum(weights * (binned["mean_excess"] - predicted) ** 2)
-        ss_tot = np.sum(weights * (binned["mean_excess"] - np.average(binned["mean_excess"], weights=weights)) ** 2)
-        r_squared = 1 - ss_res / ss_tot
+            # R-squared under the same WLS weights (w_i^2 = n_i)
+            w2 = weights**2
+            predicted = slope * binned["mean_log_size"] + intercept
+            ss_res = np.sum(w2 * (binned["mean_excess"] - predicted) ** 2)
+            ss_tot = np.sum(w2 * (binned["mean_excess"] - np.average(binned["mean_excess"], weights=w2)) ** 2)
+            r_squared = float(1 - ss_res / ss_tot) if ss_tot > 0 else 0.0
 
         return {
             "pearson_r": float(pearson_r),
             "pearson_p": float(pearson_p),
             "spearman_r": float(spearman_r),
             "spearman_p": float(spearman_p),
-            "slope_pp_per_log10": float(slope * 100),
-            "r_squared": float(r_squared),
+            "slope_pp_per_log10": slope_pp_per_log10,
+            "r_squared": r_squared,
         }
 
     def _test_maker_direction(self, con: duckdb.DuckDBPyConnection) -> pd.DataFrame:
@@ -429,6 +531,11 @@ class StatisticalTestsAnalysis(Analysis):
             if len(yes_data) < 100 or len(no_data) < 100:
                 continue
 
+            yes_contracts = yes_data["contracts"].sum()
+            no_contracts = no_data["contracts"].sum()
+            if yes_contracts <= 0 or no_contracts <= 0:
+                continue
+
             # Compute excess returns
             yes_data = yes_data.copy()
             no_data = no_data.copy()
@@ -436,8 +543,8 @@ class StatisticalTestsAnalysis(Analysis):
             no_data["excess"] = no_data["won"] - no_data["price"] / 100
 
             # Weighted means
-            yes_excess = (yes_data["excess"] * yes_data["contracts"]).sum() / yes_data["contracts"].sum()
-            no_excess = (no_data["excess"] * no_data["contracts"]).sum() / no_data["contracts"].sum()
+            yes_excess = (yes_data["excess"] * yes_data["contracts"]).sum() / yes_contracts
+            no_excess = (no_data["excess"] * no_data["contracts"]).sum() / no_contracts
 
             # For significance: sample and run t-test
             yes_sample = np.repeat(
@@ -448,6 +555,9 @@ class StatisticalTestsAnalysis(Analysis):
                 no_data["excess"].values,
                 no_data["contracts"].astype(int).clip(upper=100).values,
             )
+
+            if len(yes_sample) < 2 or len(no_sample) < 2:
+                continue
 
             # Subsample if too large
             if len(yes_sample) > 100000:
@@ -473,12 +583,14 @@ class StatisticalTestsAnalysis(Analysis):
                 }
             )
 
-        return pd.DataFrame(direction_results)
+        return pd.DataFrame(direction_results, columns=self._MAKER_DIRECTION_COLUMNS)
 
     @staticmethod
     def _cohens_d(group1: np.ndarray, group2: np.ndarray) -> float:
         """Compute Cohen's d effect size."""
         n1, n2 = len(group1), len(group2)
+        if n1 < 2 or n2 < 2:
+            return 0.0
         var1, var2 = np.var(group1, ddof=1), np.var(group2, ddof=1)
         pooled_std = np.sqrt(((n1 - 1) * var1 + (n2 - 1) * var2) / (n1 + n2 - 2))
-        return (np.mean(group1) - np.mean(group2)) / pooled_std if pooled_std > 0 else 0
+        return float((np.mean(group1) - np.mean(group2)) / pooled_std) if pooled_std > 0 else 0.0
