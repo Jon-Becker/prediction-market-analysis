@@ -1,6 +1,38 @@
+import json
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
+
+from dateutil.parser import isoparse
+
+
+def _serialize_json_field(value) -> str:
+    if value is None:
+        return "[]"
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped if stripped else "[]"
+    return json.dumps(value)
+
+
+def _parse_str(value) -> str:
+    if value is None:
+        return ""
+    return str(value)
+
+
+def _parse_time(val) -> Optional[datetime]:
+    if isinstance(val, datetime):
+        return val
+    if not isinstance(val, str):
+        return None
+    stripped = val.strip()
+    if not stripped:
+        return None
+    try:
+        return isoparse(stripped)
+    except (ValueError, TypeError):
+        return None
 
 
 @dataclass
@@ -22,29 +54,19 @@ class Market:
 
     @classmethod
     def from_dict(cls, data: dict) -> "Market":
-        def parse_time(val: Optional[str]) -> Optional[datetime]:
-            if not val:
-                return None
-            try:
-                # Handle ISO format with Z suffix
-                val = val.replace("Z", "+00:00")
-                return datetime.fromisoformat(val)
-            except (ValueError, TypeError):
-                return None
-
         return cls(
-            id=data.get("id", ""),
-            condition_id=data.get("conditionId", ""),
-            question=data.get("question", ""),
-            slug=data.get("slug", ""),
-            outcomes=str(data.get("outcomes", "[]")),
-            outcome_prices=str(data.get("outcomePrices", "[]")),
-            clob_token_ids=str(data.get("clobTokenIds", "[]")),
+            id=_parse_str(data.get("id")),
+            condition_id=_parse_str(data.get("conditionId")),
+            question=_parse_str(data.get("question")),
+            slug=_parse_str(data.get("slug")),
+            outcomes=_serialize_json_field(data.get("outcomes")),
+            outcome_prices=_serialize_json_field(data.get("outcomePrices")),
+            clob_token_ids=_serialize_json_field(data.get("clobTokenIds")),
             volume=float(data.get("volume", 0) or 0),
             liquidity=float(data.get("liquidity", 0) or 0),
-            active=data.get("active", False),
-            closed=data.get("closed", False),
-            end_date=parse_time(data.get("endDate")),
-            created_at=parse_time(data.get("createdAt")),
+            active=bool(data.get("active", False)),
+            closed=bool(data.get("closed", False)),
+            end_date=_parse_time(data.get("endDate")),
+            created_at=_parse_time(data.get("createdAt")),
             market_maker_address=data.get("marketMakerAddress"),
         )
