@@ -26,66 +26,79 @@ class YesVsNoByPriceAnalysis(Analysis):
         base_dir = Path(__file__).parent.parent.parent.parent
         self.trades_dir = Path(trades_dir or base_dir / "data" / "kalshi" / "trades")
 
+    @staticmethod
+    def _empty_dataframe() -> pd.DataFrame:
+        return pd.DataFrame(
+            {
+                "price": pd.Series(dtype="int64"),
+                "taker_yes": pd.Series(dtype="float64"),
+                "taker_no": pd.Series(dtype="float64"),
+                "maker_yes": pd.Series(dtype="float64"),
+                "maker_no": pd.Series(dtype="float64"),
+                "total": pd.Series(dtype="float64"),
+                "taker_yes_pct": pd.Series(dtype="float64"),
+                "taker_no_pct": pd.Series(dtype="float64"),
+                "maker_yes_pct": pd.Series(dtype="float64"),
+                "maker_no_pct": pd.Series(dtype="float64"),
+            }
+        )
+
     def run(self) -> AnalysisOutput:
         """Execute the analysis and return outputs."""
-        con = duckdb.connect()
+        trade_files = sorted(self.trades_dir.glob("*.parquet")) if self.trades_dir.exists() else []
+        if not trade_files:
+            df = self._empty_dataframe()
+        else:
+            with duckdb.connect() as con:
+                df = con.execute(
+                    """
+                    WITH raw_trades AS (
+                        SELECT yes_price, no_price, taker_side, count
+                        FROM read_parquet(?)
+                        WHERE taker_side IN ('yes', 'no')
+                          AND count > 0
+                    ),
+                    role_prices AS (
+                        SELECT yes_price AS price, 'taker_yes' AS role, count AS contracts
+                        FROM raw_trades
+                        WHERE taker_side = 'yes'
+                        UNION ALL
+                        SELECT no_price AS price, 'taker_no' AS role, count AS contracts
+                        FROM raw_trades
+                        WHERE taker_side = 'no'
+                        UNION ALL
+                        SELECT yes_price AS price, 'maker_yes' AS role, count AS contracts
+                        FROM raw_trades
+                        WHERE taker_side = 'no'
+                        UNION ALL
+                        SELECT no_price AS price, 'maker_no' AS role, count AS contracts
+                        FROM raw_trades
+                        WHERE taker_side = 'yes'
+                    )
+                    SELECT
+                        price,
+                        COALESCE(SUM(CASE WHEN role = 'taker_yes' THEN contracts ELSE 0 END), 0) AS taker_yes,
+                        COALESCE(SUM(CASE WHEN role = 'taker_no' THEN contracts ELSE 0 END), 0) AS taker_no,
+                        COALESCE(SUM(CASE WHEN role = 'maker_yes' THEN contracts ELSE 0 END), 0) AS maker_yes,
+                        COALESCE(SUM(CASE WHEN role = 'maker_no' THEN contracts ELSE 0 END), 0) AS maker_no
+                    FROM role_prices
+                    WHERE price BETWEEN 1 AND 99
+                    GROUP BY price
+                    HAVING SUM(contracts) > 0
+                    ORDER BY price
+                    """,
+                    [[str(p) for p in trade_files]],
+                ).df()
 
-        df = con.execute(
-            f"""
-            WITH taker_yes AS (
-                SELECT yes_price AS price, SUM(count) AS contracts
-                FROM '{self.trades_dir}/*.parquet'
-                WHERE taker_side = 'yes'
-                GROUP BY yes_price
-            ),
-            taker_no AS (
-                SELECT no_price AS price, SUM(count) AS contracts
-                FROM '{self.trades_dir}/*.parquet'
-                WHERE taker_side = 'no'
-                GROUP BY no_price
-            ),
-            maker_yes AS (
-                SELECT yes_price AS price, SUM(count) AS contracts
-                FROM '{self.trades_dir}/*.parquet'
-                WHERE taker_side = 'no'
-                GROUP BY yes_price
-            ),
-            maker_no AS (
-                SELECT no_price AS price, SUM(count) AS contracts
-                FROM '{self.trades_dir}/*.parquet'
-                WHERE taker_side = 'yes'
-                GROUP BY no_price
-            ),
-            all_prices AS (
-                SELECT DISTINCT price FROM (
-                    SELECT price FROM taker_yes
-                    UNION SELECT price FROM taker_no
-                    UNION SELECT price FROM maker_yes
-                    UNION SELECT price FROM maker_no
-                )
-                WHERE price BETWEEN 1 AND 99
-            )
-            SELECT
-                p.price,
-                COALESCE(ty.contracts, 0) AS taker_yes,
-                COALESCE(tn.contracts, 0) AS taker_no,
-                COALESCE(my.contracts, 0) AS maker_yes,
-                COALESCE(mn.contracts, 0) AS maker_no
-            FROM all_prices p
-            LEFT JOIN taker_yes ty ON p.price = ty.price
-            LEFT JOIN taker_no tn ON p.price = tn.price
-            LEFT JOIN maker_yes my ON p.price = my.price
-            LEFT JOIN maker_no mn ON p.price = mn.price
-            ORDER BY p.price
-            """
-        ).df()
-
-        # Calculate percentages for 100% stacked bar
-        df["total"] = df["taker_yes"] + df["taker_no"] + df["maker_yes"] + df["maker_no"]
-        df["taker_yes_pct"] = df["taker_yes"] / df["total"] * 100
-        df["taker_no_pct"] = df["taker_no"] / df["total"] * 100
-        df["maker_yes_pct"] = df["maker_yes"] / df["total"] * 100
-        df["maker_no_pct"] = df["maker_no"] / df["total"] * 100
+        if df.empty:
+            df = self._empty_dataframe()
+        else:
+            # Calculate percentages for 100% stacked bar
+            df["total"] = df["taker_yes"] + df["taker_no"] + df["maker_yes"] + df["maker_no"]
+            df["taker_yes_pct"] = df["taker_yes"] / df["total"] * 100
+            df["taker_no_pct"] = df["taker_no"] / df["total"] * 100
+            df["maker_yes_pct"] = df["maker_yes"] / df["total"] * 100
+            df["maker_no_pct"] = df["maker_no"] / df["total"] * 100
 
         fig = self._create_figure(df)
         chart = self._create_chart(df)
@@ -138,10 +151,10 @@ class YesVsNoByPriceAnalysis(Analysis):
         chart_data = [
             {
                 "price": int(row["price"]),
-                "taker_yes": round(row["taker_yes_pct"], 2),
-                "maker_yes": round(row["maker_yes_pct"], 2),
-                "taker_no": round(row["taker_no_pct"], 2),
-                "maker_no": round(row["maker_no_pct"], 2),
+                "taker_yes": round(float(row["taker_yes_pct"]), 2) if pd.notna(row["taker_yes_pct"]) else None,
+                "maker_yes": round(float(row["maker_yes_pct"]), 2) if pd.notna(row["maker_yes_pct"]) else None,
+                "taker_no": round(float(row["taker_no_pct"]), 2) if pd.notna(row["taker_no_pct"]) else None,
+                "maker_no": round(float(row["maker_no_pct"]), 2) if pd.notna(row["maker_no_pct"]) else None,
             }
             for _, row in df.iterrows()
         ]
