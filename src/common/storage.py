@@ -1,3 +1,4 @@
+import os
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -24,6 +25,11 @@ class ParquetStorage:
     def _chunk_path(self, start: int, end: int) -> Path:
         return self.data_dir / f"markets_{start}_{end}.parquet"
 
+    def _write_parquet_atomic(self, df: pd.DataFrame, path: Path) -> None:
+        tmp_path = path.with_name(f".{path.name}.tmp")
+        df.to_parquet(tmp_path)
+        os.replace(tmp_path, path)
+
     def _load_existing_tickers(self) -> set[str]:
         """Load all existing tickers for deduplication."""
         if self._existing_tickers is not None:
@@ -31,7 +37,12 @@ class ParquetStorage:
         self._existing_tickers = set()
         chunks = self._get_market_chunks()
         if chunks:
-            result = duckdb.sql(f"SELECT DISTINCT ticker FROM '{self.data_dir}/markets_*.parquet'").fetchall()
+            chunk_paths = [str(c) for c in chunks]
+            con = duckdb.connect()
+            try:
+                result = con.execute("SELECT DISTINCT ticker FROM read_parquet(?)", [chunk_paths]).fetchall()
+            finally:
+                con.close()
             self._existing_tickers = {row[0] for row in result}
         return self._existing_tickers
 
@@ -55,23 +66,25 @@ class ParquetStorage:
         chunks = self._get_market_chunks()
 
         if not chunks:
-            chunk_path = self._chunk_path(0, self.CHUNK_SIZE)
-            new_df.to_parquet(chunk_path)
-            return len(existing)
-
-        last_chunk = chunks[-1]
-        last_df = pd.read_parquet(last_chunk)
-        combined = pd.concat([last_df, new_df], ignore_index=True)
-
-        start = int(last_chunk.stem.split("_")[1])
-        if len(combined) <= self.CHUNK_SIZE:
-            combined.to_parquet(last_chunk)
+            combined = new_df
+            start = 0
+            prev_chunk: Path | None = None
         else:
-            first_part = combined.iloc[: self.CHUNK_SIZE]
-            first_part.to_parquet(last_chunk)
-            remaining = combined.iloc[self.CHUNK_SIZE :]
-            new_start = start + self.CHUNK_SIZE
-            new_chunk_path = self._chunk_path(new_start, new_start + self.CHUNK_SIZE)
-            remaining.to_parquet(new_chunk_path)
+            last_chunk = chunks[-1]
+            last_df = pd.read_parquet(last_chunk)
+            combined = pd.concat([last_df, new_df], ignore_index=True)
+            start = int(last_chunk.stem.split("_")[1])
+            prev_chunk = last_chunk
+
+        written_paths: set[Path] = set()
+        for offset in range(0, len(combined), self.CHUNK_SIZE):
+            part = combined.iloc[offset : offset + self.CHUNK_SIZE]
+            chunk_start = start + offset
+            chunk_path = self._chunk_path(chunk_start, chunk_start + len(part))
+            self._write_parquet_atomic(part, chunk_path)
+            written_paths.add(chunk_path)
+
+        if prev_chunk is not None and prev_chunk not in written_paths and prev_chunk.exists():
+            prev_chunk.unlink()
 
         return len(existing)
