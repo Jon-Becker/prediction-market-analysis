@@ -1,5 +1,6 @@
 """Indexer for Kalshi trades data."""
 
+import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 from datetime import datetime
@@ -43,24 +44,39 @@ class KalshiTradesIndexer(Indexer):
         # Load existing trade IDs for deduplication
         existing_trade_ids: set[str] = set()
         existing_tickers: set[str] = set()
-        parquet_files = list(DATA_DIR.glob("trades_*.parquet"))
+        parquet_files = sorted(DATA_DIR.glob("trades_*.parquet"))
         if parquet_files:
             print("Loading existing trades for deduplication...")
             try:
-                result = duckdb.sql(f"SELECT DISTINCT trade_id, ticker FROM '{DATA_DIR}/trades_*.parquet'").fetchall()
+                with duckdb.connect() as con:
+                    result = con.execute(
+                        "SELECT DISTINCT trade_id, ticker FROM read_parquet(?)",
+                        [[str(p) for p in parquet_files]],
+                    ).fetchall()
                 for trade_id, ticker in result:
                     existing_trade_ids.add(trade_id)
                     existing_tickers.add(ticker)
                 print(f"Found {len(existing_trade_ids)} existing trades")
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"Warning: failed to load existing trades: {e}")
 
-        all_tickers = duckdb.sql(f"""
-            SELECT DISTINCT ticker FROM '{MARKETS_DIR}/markets_*_*.parquet'
-            WHERE volume >= 100
-            ORDER BY ticker
-        """).fetchall()
-        all_tickers = [row[0] for row in all_tickers]
+        market_files = sorted(MARKETS_DIR.glob("markets_*_*.parquet")) if MARKETS_DIR.exists() else []
+        if not market_files:
+            print(f"No market parquet files found in {MARKETS_DIR}")
+            return
+
+        with duckdb.connect() as con:
+            all_tickers = [
+                row[0]
+                for row in con.execute(
+                    """
+                    SELECT DISTINCT ticker FROM read_parquet(?)
+                    WHERE volume >= 100 AND ticker IS NOT NULL
+                    ORDER BY ticker
+                    """,
+                    [[str(p) for p in market_files]],
+                ).fetchall()
+            ]
         print(f"Found {len(all_tickers)} unique markets")
 
         # Filter to tickers not fully processed
@@ -96,8 +112,10 @@ class KalshiTradesIndexer(Indexer):
             if not trades_batch:
                 return 0
             chunk_path = DATA_DIR / f"trades_{next_chunk_idx}_{next_chunk_idx + BATCH_SIZE}.parquet"
+            tmp_path = chunk_path.with_name(f".{chunk_path.name}.tmp")
             df = pd.DataFrame(trades_batch)
-            df.to_parquet(chunk_path)
+            df.to_parquet(tmp_path)
+            os.replace(tmp_path, chunk_path)
             next_chunk_idx += BATCH_SIZE
             return len(trades_batch)
 
@@ -114,9 +132,13 @@ class KalshiTradesIndexer(Indexer):
                 if not trades:
                     return []
                 fetched_at = datetime.utcnow()
-                return [
-                    {**asdict(t), "_fetched_at": fetched_at} for t in trades if t.trade_id not in existing_trade_ids
-                ]
+                seen_ids: set[str] = set()
+                unique_trades: list[dict] = []
+                for t in trades:
+                    if t.trade_id not in existing_trade_ids and t.trade_id not in seen_ids:
+                        seen_ids.add(t.trade_id)
+                        unique_trades.append({**asdict(t), "_fetched_at": fetched_at})
+                return unique_trades
             finally:
                 client.close()
 
