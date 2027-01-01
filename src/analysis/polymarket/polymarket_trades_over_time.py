@@ -12,6 +12,11 @@ from src.common.analysis import Analysis, AnalysisOutput
 from src.common.interfaces.chart import ChartConfig, ChartType, UnitType
 
 
+def _has_parquet_files(directory: Path) -> bool:
+    """Return True if directory exists and contains at least one parquet file."""
+    return directory.exists() and any(directory.glob("*.parquet"))
+
+
 class PolymarketTradesOverTimeAnalysis(Analysis):
     """Analyze trade counts per block on Polymarket (extremely granular)."""
 
@@ -32,44 +37,65 @@ class PolymarketTradesOverTimeAnalysis(Analysis):
 
     def run(self) -> AnalysisOutput:
         """Execute the analysis and return outputs."""
-        con = duckdb.connect()
-
-        with self.progress("Counting trades per block"):
-            # Count trades per block (no interpolation - only blocks with trades)
-            # Combines CTF Exchange trades and legacy FPMM trades
-            trades_per_block = con.execute(
+        trade_sources = []
+        if _has_parquet_files(self.trades_dir):
+            trade_sources.append(
                 f"""
-                SELECT
-                    block_number,
-                    SUM(trade_count) AS trade_count
-                FROM (
-                    SELECT block_number, COUNT(*) AS trade_count
-                    FROM '{self.trades_dir}/*.parquet'
-                    GROUP BY block_number
-                    UNION ALL
-                    SELECT block_number, COUNT(*) AS trade_count
-                    FROM '{self.legacy_trades_dir}/*.parquet'
-                    GROUP BY block_number
-                )
+                SELECT block_number, COUNT(*) AS trade_count
+                FROM '{self.trades_dir}/*.parquet'
                 GROUP BY block_number
-                ORDER BY block_number
                 """
-            ).df()
-
-        with self.progress("Joining with block timestamps"):
-            # Join with blocks to get timestamps
-            con.register("trades_per_block", trades_per_block)
-            df = con.execute(
+            )
+        if _has_parquet_files(self.legacy_trades_dir):
+            trade_sources.append(
                 f"""
-                SELECT
-                    t.block_number,
-                    b.timestamp,
-                    t.trade_count
-                FROM trades_per_block t
-                JOIN '{self.blocks_dir}/*.parquet' b ON t.block_number = b.block_number
-                ORDER BY t.block_number
+                SELECT block_number, COUNT(*) AS trade_count
+                FROM '{self.legacy_trades_dir}/*.parquet'
+                GROUP BY block_number
                 """
-            ).df()
+            )
+
+        if not trade_sources or not _has_parquet_files(self.blocks_dir):
+            df = pd.DataFrame(columns=["block_number", "timestamp", "trade_count", "datetime"])
+            fig = self._create_figure(df)
+            chart = self._create_chart(df)
+            return AnalysisOutput(figure=fig, data=df, chart=chart)
+
+        con = duckdb.connect()
+        try:
+            with self.progress("Counting trades per block"):
+                # Count trades per block (no interpolation - only blocks with trades)
+                # Combines available CTF Exchange trades and legacy FPMM trades
+                union_query = "\nUNION ALL\n".join(trade_sources)
+                trades_per_block = con.execute(
+                    f"""
+                    SELECT
+                        block_number,
+                        SUM(trade_count) AS trade_count
+                    FROM (
+                        {union_query}
+                    )
+                    GROUP BY block_number
+                    ORDER BY block_number
+                    """
+                ).df()
+
+            with self.progress("Joining with block timestamps"):
+                # Join with blocks to get timestamps
+                con.register("trades_per_block", trades_per_block)
+                df = con.execute(
+                    f"""
+                    SELECT
+                        t.block_number,
+                        b.timestamp,
+                        t.trade_count
+                    FROM trades_per_block t
+                    JOIN '{self.blocks_dir}/*.parquet' b ON t.block_number = b.block_number
+                    ORDER BY t.block_number
+                    """
+                ).df()
+        finally:
+            con.close()
 
         # Convert timestamp to datetime (timestamp is ISO string format)
         df["datetime"] = pd.to_datetime(df["timestamp"])

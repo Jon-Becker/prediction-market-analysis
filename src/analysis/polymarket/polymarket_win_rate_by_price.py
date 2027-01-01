@@ -14,6 +14,11 @@ from src.common.analysis import Analysis, AnalysisOutput
 from src.common.interfaces.chart import ChartConfig, ChartType, UnitType
 
 
+def _has_parquet_files(directory: Path) -> bool:
+    """Return True if directory exists and contains at least one parquet file."""
+    return directory.exists() and any(directory.glob("*.parquet"))
+
+
 class PolymarketWinRateByPriceAnalysis(Analysis):
     """Analyze win rate by price to assess market calibration on Polymarket."""
 
@@ -38,143 +43,152 @@ class PolymarketWinRateByPriceAnalysis(Analysis):
 
     def run(self) -> AnalysisOutput:
         """Execute the analysis and return outputs."""
+        if not _has_parquet_files(self.markets_dir) or not _has_parquet_files(self.trades_dir):
+            df = pd.DataFrame(columns=["price", "total_trades", "wins", "win_rate"])
+            metrics = self._compute_calibration_metrics(df)
+            fig = self._create_figure(df, metrics)
+            chart = self._create_chart(df)
+            return AnalysisOutput(figure=fig, data=df, chart=chart, metadata=metrics)
+
         con = duckdb.connect()
+        try:
+            # Step 1: Build CTF token_id -> won mapping for resolved markets
+            # A market is resolved if one outcome price is > 0.99 and the other < 0.01
+            markets_df = con.execute(
+                f"""
+                SELECT id, clob_token_ids, outcome_prices, market_maker_address
+                FROM '{self.markets_dir}/*.parquet'
+                WHERE closed = true
+                """
+            ).df()
 
-        # Step 1: Build CTF token_id -> won mapping for resolved markets
-        # A market is resolved if one outcome price is > 0.99 and the other < 0.01
-        markets_df = con.execute(
-            f"""
-            SELECT id, clob_token_ids, outcome_prices, market_maker_address
-            FROM '{self.markets_dir}/*.parquet'
-            WHERE closed = true
-            """
-        ).df()
+            token_won: dict[str, bool] = {}
+            fpmm_resolution: dict[str, int] = {}
 
-        token_won: dict[str, bool] = {}
-        fpmm_resolution: dict[str, int] = {}
+            for _, row in markets_df.iterrows():
+                try:
+                    prices = json.loads(row["outcome_prices"]) if row["outcome_prices"] else None
+                    if not prices or len(prices) != 2:
+                        continue
+                    p0, p1 = float(prices[0]), float(prices[1])
 
-        for _, row in markets_df.iterrows():
-            try:
-                prices = json.loads(row["outcome_prices"]) if row["outcome_prices"] else None
-                if not prices or len(prices) != 2:
+                    # Determine winning outcome
+                    winning_outcome = None
+                    if p0 > 0.99 and p1 < 0.01:
+                        winning_outcome = 0
+                    elif p0 < 0.01 and p1 > 0.99:
+                        winning_outcome = 1
+                    else:
+                        continue
+
+                    # CTF token resolution
+                    token_ids = json.loads(row["clob_token_ids"]) if row["clob_token_ids"] else None
+                    if token_ids and len(token_ids) == 2:
+                        token_won[token_ids[0]] = winning_outcome == 0
+                        token_won[token_ids[1]] = winning_outcome == 1
+
+                    # FPMM resolution
+                    fpmm_addr = row.get("market_maker_address")
+                    if isinstance(fpmm_addr, str) and fpmm_addr:
+                        fpmm_resolution[fpmm_addr.lower()] = winning_outcome
+
+                except (json.JSONDecodeError, ValueError, TypeError):
                     continue
-                p0, p1 = float(prices[0]), float(prices[1])
 
-                # Determine winning outcome
-                winning_outcome = None
-                if p0 > 0.99 and p1 < 0.01:
-                    winning_outcome = 0
-                elif p0 < 0.01 and p1 > 0.99:
-                    winning_outcome = 1
-                else:
-                    continue
+            # Step 2: Register CTF token mapping
+            con.execute("CREATE TABLE token_resolution (token_id VARCHAR, won BOOLEAN)")
+            con.executemany("INSERT INTO token_resolution VALUES (?, ?)", list(token_won.items()))
 
-                # CTF token resolution
-                token_ids = json.loads(row["clob_token_ids"]) if row["clob_token_ids"] else None
-                if token_ids and len(token_ids) == 2:
-                    token_won[token_ids[0]] = winning_outcome == 0
-                    token_won[token_ids[1]] = winning_outcome == 1
+            # Step 3: Filter FPMM resolution to USDC markets only
+            if self.collateral_lookup_path.exists():
+                with open(self.collateral_lookup_path) as f:
+                    collateral_lookup = json.load(f)
+                usdc_markets = {
+                    addr.lower() for addr, info in collateral_lookup.items() if info["collateral_symbol"] == "USDC"
+                }
+                fpmm_resolution = {k: v for k, v in fpmm_resolution.items() if k in usdc_markets}
 
-                # FPMM resolution
-                fpmm_addr = row.get("market_maker_address")
-                if isinstance(fpmm_addr, str) and fpmm_addr:
-                    fpmm_resolution[fpmm_addr.lower()] = winning_outcome
+            # Register FPMM resolution table
+            con.execute("CREATE TABLE fpmm_resolution (fpmm_address VARCHAR, winning_outcome BIGINT)")
+            if fpmm_resolution:
+                con.executemany("INSERT INTO fpmm_resolution VALUES (?, ?)", list(fpmm_resolution.items()))
 
-            except (json.JSONDecodeError, ValueError, TypeError):
-                continue
-
-        # Step 2: Register CTF token mapping
-        con.execute("CREATE TABLE token_resolution (token_id VARCHAR, won BOOLEAN)")
-        con.executemany("INSERT INTO token_resolution VALUES (?, ?)", list(token_won.items()))
-
-        # Step 3: Filter FPMM resolution to USDC markets only
-        if self.collateral_lookup_path.exists():
-            with open(self.collateral_lookup_path) as f:
-                collateral_lookup = json.load(f)
-            usdc_markets = {
-                addr.lower() for addr, info in collateral_lookup.items() if info["collateral_symbol"] == "USDC"
-            }
-            fpmm_resolution = {k: v for k, v in fpmm_resolution.items() if k in usdc_markets}
-
-        # Register FPMM resolution table
-        con.execute("CREATE TABLE fpmm_resolution (fpmm_address VARCHAR, winning_outcome BIGINT)")
-        if fpmm_resolution:
-            con.executemany("INSERT INTO fpmm_resolution VALUES (?, ?)", list(fpmm_resolution.items()))
-
-        # Step 4: Build CTF trade positions query
-        ctf_trades_query = f"""
-            -- CTF Buyer side (buying outcome tokens with USDC)
-            SELECT
-                CASE
-                    WHEN t.maker_asset_id = '0' THEN ROUND(100.0 * t.maker_amount / t.taker_amount)
-                    ELSE ROUND(100.0 * t.taker_amount / t.maker_amount)
-                END AS price,
-                tr.won
-            FROM '{self.trades_dir}/*.parquet' t
-            INNER JOIN token_resolution tr ON (
-                CASE WHEN t.maker_asset_id = '0' THEN t.taker_asset_id ELSE t.maker_asset_id END = tr.token_id
-            )
-            WHERE t.taker_amount > 0 AND t.maker_amount > 0
-
-            UNION ALL
-
-            -- CTF Seller side (selling outcome tokens for USDC) - counterparty
-            SELECT
-                CASE
-                    WHEN t.maker_asset_id = '0' THEN ROUND(100.0 - 100.0 * t.maker_amount / t.taker_amount)
-                    ELSE ROUND(100.0 - 100.0 * t.taker_amount / t.maker_amount)
-                END AS price,
-                NOT tr.won AS won
-            FROM '{self.trades_dir}/*.parquet' t
-            INNER JOIN token_resolution tr ON (
-                CASE WHEN t.maker_asset_id = '0' THEN t.taker_asset_id ELSE t.maker_asset_id END = tr.token_id
-            )
-            WHERE t.taker_amount > 0 AND t.maker_amount > 0
-        """
-
-        # Step 5: Build legacy FPMM trade positions query
-        legacy_trades_query = ""
-        if fpmm_resolution and self.legacy_trades_dir.exists():
-            legacy_trades_query = f"""
-                UNION ALL
-
-                -- Legacy FPMM Buyer side
+            # Step 4: Build CTF trade positions query
+            ctf_trades_query = f"""
+                -- CTF Buyer side (buying outcome tokens with USDC)
                 SELECT
-                    ROUND(100.0 * t.amount::DOUBLE / t.outcome_tokens::DOUBLE) AS price,
-                    (t.outcome_index = r.winning_outcome) AS won
-                FROM '{self.legacy_trades_dir}/*.parquet' t
-                INNER JOIN fpmm_resolution r ON LOWER(t.fpmm_address) = r.fpmm_address
-                WHERE t.outcome_tokens::DOUBLE > 0
+                    CASE
+                        WHEN t.maker_asset_id = '0' THEN ROUND(100.0 * t.maker_amount / t.taker_amount)
+                        ELSE ROUND(100.0 * t.taker_amount / t.maker_amount)
+                    END AS price,
+                    tr.won
+                FROM '{self.trades_dir}/*.parquet' t
+                INNER JOIN token_resolution tr ON (
+                    CASE WHEN t.maker_asset_id = '0' THEN t.taker_asset_id ELSE t.maker_asset_id END = tr.token_id
+                )
+                WHERE t.taker_amount > 0 AND t.maker_amount > 0
 
                 UNION ALL
 
-                -- Legacy FPMM Seller side (counterparty)
+                -- CTF Seller side (selling outcome tokens for USDC) - counterparty
                 SELECT
-                    ROUND(100.0 - 100.0 * t.amount::DOUBLE / t.outcome_tokens::DOUBLE) AS price,
-                    (t.outcome_index != r.winning_outcome) AS won
-                FROM '{self.legacy_trades_dir}/*.parquet' t
-                INNER JOIN fpmm_resolution r ON LOWER(t.fpmm_address) = r.fpmm_address
-                WHERE t.outcome_tokens::DOUBLE > 0
+                    CASE
+                        WHEN t.maker_asset_id = '0' THEN ROUND(100.0 - 100.0 * t.maker_amount / t.taker_amount)
+                        ELSE ROUND(100.0 - 100.0 * t.taker_amount / t.maker_amount)
+                    END AS price,
+                    NOT tr.won AS won
+                FROM '{self.trades_dir}/*.parquet' t
+                INNER JOIN token_resolution tr ON (
+                    CASE WHEN t.maker_asset_id = '0' THEN t.taker_asset_id ELSE t.maker_asset_id END = tr.token_id
+                )
+                WHERE t.taker_amount > 0 AND t.maker_amount > 0
             """
 
-        # Step 6: Aggregate all trade positions by price
-        df = con.execute(
-            f"""
-            WITH trade_positions AS (
-                {ctf_trades_query}
-                {legacy_trades_query}
-            )
-            SELECT
-                price,
-                COUNT(*) AS total_trades,
-                SUM(CASE WHEN won THEN 1 ELSE 0 END) AS wins,
-                100.0 * SUM(CASE WHEN won THEN 1 ELSE 0 END) / COUNT(*) AS win_rate
-            FROM trade_positions
-            WHERE price >= 1 AND price <= 99
-            GROUP BY price
-            ORDER BY price
-            """
-        ).df()
+            # Step 5: Build legacy FPMM trade positions query
+            legacy_trades_query = ""
+            if fpmm_resolution and _has_parquet_files(self.legacy_trades_dir):
+                legacy_trades_query = f"""
+                    UNION ALL
+
+                    -- Legacy FPMM Buyer side
+                    SELECT
+                        ROUND(100.0 * t.amount::DOUBLE / t.outcome_tokens::DOUBLE) AS price,
+                        (t.outcome_index = r.winning_outcome) AS won
+                    FROM '{self.legacy_trades_dir}/*.parquet' t
+                    INNER JOIN fpmm_resolution r ON LOWER(t.fpmm_address) = r.fpmm_address
+                    WHERE t.outcome_tokens::DOUBLE > 0
+
+                    UNION ALL
+
+                    -- Legacy FPMM Seller side (counterparty)
+                    SELECT
+                        ROUND(100.0 - 100.0 * t.amount::DOUBLE / t.outcome_tokens::DOUBLE) AS price,
+                        (t.outcome_index != r.winning_outcome) AS won
+                    FROM '{self.legacy_trades_dir}/*.parquet' t
+                    INNER JOIN fpmm_resolution r ON LOWER(t.fpmm_address) = r.fpmm_address
+                    WHERE t.outcome_tokens::DOUBLE > 0
+                """
+
+            # Step 6: Aggregate all trade positions by price
+            df = con.execute(
+                f"""
+                WITH trade_positions AS (
+                    {ctf_trades_query}
+                    {legacy_trades_query}
+                )
+                SELECT
+                    price,
+                    COUNT(*) AS total_trades,
+                    SUM(CASE WHEN won THEN 1 ELSE 0 END) AS wins,
+                    100.0 * SUM(CASE WHEN won THEN 1 ELSE 0 END) / COUNT(*) AS win_rate
+                FROM trade_positions
+                WHERE price >= 1 AND price <= 99
+                GROUP BY price
+                ORDER BY price
+                """
+            ).df()
+        finally:
+            con.close()
 
         # Compute calibration metrics from aggregated data
         metrics = self._compute_calibration_metrics(df)
