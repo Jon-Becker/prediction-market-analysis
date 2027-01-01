@@ -1,12 +1,27 @@
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Optional, Union
 
 from dateutil.parser import isoparse
 
 
 def parse_datetime(val: str) -> datetime:
     return isoparse(val)
+
+
+def _parse_dollars_to_cents(val: Optional[Union[str, int, float]]) -> Optional[int]:
+    """Convert dollar values like '0.5600' to integer cents using exact decimal arithmetic."""
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return None
+    return int((Decimal(str(val).strip()) * 100).to_integral_value(rounding=ROUND_HALF_UP))
+
+
+def _parse_float_string_to_int(val: Optional[Union[str, int, float]]) -> int:
+    """Convert numeric string values like '10.00' to integers."""
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return 0
+    return int(Decimal(str(val).strip()).to_integral_value(rounding=ROUND_HALF_UP))
 
 
 @dataclass
@@ -21,25 +36,16 @@ class Trade:
 
     @classmethod
     def from_dict(cls, data: dict) -> "Trade":
-        def parse_dollars_to_cents(val: Optional[str]) -> int:
-            """Converts string dollar values like '0.5600' to integer cents (56)."""
-            if not val:
-                return 0
-            return int(float(val) * 100)
-
-        def parse_float_string_to_int(val: Optional[str]) -> int:
-            """Converts string float values like '10.00' to integers (10)."""
-            if not val:
-                return 0
-            return int(float(val))
+        yes_price = _parse_dollars_to_cents(data.get("yes_price_dollars"))
+        no_price = _parse_dollars_to_cents(data.get("no_price_dollars"))
 
         return cls(
             trade_id=data["trade_id"],
             ticker=data["ticker"],
             # Map the exact keys from the JSON and convert to standard ints
-            count=parse_float_string_to_int(data.get("count_fp")),
-            yes_price=parse_dollars_to_cents(data.get("yes_price_dollars")),
-            no_price=parse_dollars_to_cents(data.get("no_price_dollars")),
+            count=_parse_float_string_to_int(data.get("count_fp")),
+            yes_price=yes_price if yes_price is not None else 0,
+            no_price=no_price if no_price is not None else 0,
             taker_side=data.get("taker_side", ""),
             created_time=parse_datetime(data["created_time"]),
         )
@@ -74,18 +80,6 @@ class Market:
                 return None
             return parse_datetime(val)
 
-        def parse_dollars_to_cents(val: Optional[str]) -> Optional[int]:
-            """Converts string dollar values like '0.5600' to integer cents (56)."""
-            if not val:
-                return None
-            return int(float(val) * 100)
-
-        def parse_float_string_to_int(val: Optional[str]) -> int:
-            """Converts string float values like '10.00' to integers (10)."""
-            if not val:
-                return 0
-            return int(float(val))
-
         return cls(
             ticker=data["ticker"],
             event_ticker=data["event_ticker"],
@@ -95,15 +89,15 @@ class Market:
             no_sub_title=data.get("no_sub_title", ""),
             status=data["status"],
             # Map to the exact keys in the JSON and convert to cents
-            yes_bid=parse_dollars_to_cents(data.get("yes_bid_dollars")),
-            yes_ask=parse_dollars_to_cents(data.get("yes_ask_dollars")),
-            no_bid=parse_dollars_to_cents(data.get("no_bid_dollars")),
-            no_ask=parse_dollars_to_cents(data.get("no_ask_dollars")),
-            last_price=parse_dollars_to_cents(data.get("last_price_dollars")),
+            yes_bid=_parse_dollars_to_cents(data.get("yes_bid_dollars")),
+            yes_ask=_parse_dollars_to_cents(data.get("yes_ask_dollars")),
+            no_bid=_parse_dollars_to_cents(data.get("no_bid_dollars")),
+            no_ask=_parse_dollars_to_cents(data.get("no_ask_dollars")),
+            last_price=_parse_dollars_to_cents(data.get("last_price_dollars")),
             # Map to the _fp (floating point) keys and convert to ints
-            volume=parse_float_string_to_int(data.get("volume_fp")),
-            volume_24h=parse_float_string_to_int(data.get("volume_24h_fp")),
-            open_interest=parse_float_string_to_int(data.get("open_interest_fp")),
+            volume=_parse_float_string_to_int(data.get("volume_fp")),
+            volume_24h=_parse_float_string_to_int(data.get("volume_24h_fp")),
+            open_interest=_parse_float_string_to_int(data.get("open_interest_fp")),
             result=data.get("result", ""),
             created_time=parse_time(data.get("created_time")),
             open_time=parse_time(data.get("open_time")),
