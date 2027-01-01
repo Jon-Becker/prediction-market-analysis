@@ -43,38 +43,40 @@ class EvYesVsNoAnalysis(Analysis):
     def run(self) -> AnalysisOutput:
         """Execute the analysis and return outputs."""
         con = duckdb.connect()
+        try:
+            # Calculate YES win rate at each yes_price
+            yes_df = con.execute(
+                f"""
+                SELECT
+                    t.yes_price AS price,
+                    SUM(CASE WHEN m.result = 'yes' THEN t.count ELSE 0 END) * 1.0 / SUM(t.count) AS win_rate,
+                    SUM(t.count) AS total_contracts
+                FROM '{self.trades_dir}/*.parquet' t
+                INNER JOIN '{self.markets_dir}/*.parquet' m ON t.ticker = m.ticker
+                WHERE m.result IN ('yes', 'no')
+                  AND t.yes_price BETWEEN 1 AND 99
+                GROUP BY t.yes_price
+                ORDER BY t.yes_price
+                """
+            ).df()
 
-        # Calculate YES win rate at each yes_price
-        yes_df = con.execute(
-            f"""
-            SELECT
-                t.yes_price AS price,
-                SUM(CASE WHEN m.result = 'yes' THEN t.count ELSE 0 END) * 1.0 / SUM(t.count) AS win_rate,
-                SUM(t.count) AS total_contracts
-            FROM '{self.trades_dir}/*.parquet' t
-            INNER JOIN '{self.markets_dir}/*.parquet' m ON t.ticker = m.ticker
-            WHERE m.result IN ('yes', 'no')
-              AND t.yes_price BETWEEN 1 AND 99
-            GROUP BY t.yes_price
-            ORDER BY t.yes_price
-            """
-        ).df()
-
-        # Calculate NO win rate at each no_price
-        no_df = con.execute(
-            f"""
-            SELECT
-                t.no_price AS price,
-                SUM(CASE WHEN m.result = 'no' THEN t.count ELSE 0 END) * 1.0 / SUM(t.count) AS win_rate,
-                SUM(t.count) AS total_contracts
-            FROM '{self.trades_dir}/*.parquet' t
-            INNER JOIN '{self.markets_dir}/*.parquet' m ON t.ticker = m.ticker
-            WHERE m.result IN ('yes', 'no')
-              AND t.no_price BETWEEN 1 AND 99
-            GROUP BY t.no_price
-            ORDER BY t.no_price
-            """
-        ).df()
+            # Calculate NO win rate at each no_price
+            no_df = con.execute(
+                f"""
+                SELECT
+                    t.no_price AS price,
+                    SUM(CASE WHEN m.result = 'no' THEN t.count ELSE 0 END) * 1.0 / SUM(t.count) AS win_rate,
+                    SUM(t.count) AS total_contracts
+                FROM '{self.trades_dir}/*.parquet' t
+                INNER JOIN '{self.markets_dir}/*.parquet' m ON t.ticker = m.ticker
+                WHERE m.result IN ('yes', 'no')
+                  AND t.no_price BETWEEN 1 AND 99
+                GROUP BY t.no_price
+                ORDER BY t.no_price
+                """
+            ).df()
+        finally:
+            con.close()
 
         # Calculate EV = 100 * win_rate - price
         yes_df["ev"] = 100 * yes_df["win_rate"] - yes_df["price"]
@@ -111,12 +113,30 @@ class EvYesVsNoAnalysis(Analysis):
         )
 
         combined_df["implied_prob"] = combined_df["price"] / 100
-        combined_df["best_ev"] = np.maximum(combined_df["yes_ev"].fillna(-100), combined_df["no_ev"].fillna(-100))
-        combined_df["best_bet"] = np.where(
-            combined_df["yes_ev"].fillna(-100) > combined_df["no_ev"].fillna(-100),
-            "YES",
-            "NO",
-        )
+
+        has_yes = combined_df["yes_ev"].notna()
+        has_no = combined_df["no_ev"].notna()
+        only_yes = has_yes & ~has_no
+        only_no = ~has_yes & has_no
+        both = has_yes & has_no
+
+        best_ev = np.full(len(combined_df), np.nan)
+        best_bet = np.full(len(combined_df), None, dtype=object)
+
+        best_ev[only_yes] = combined_df.loc[only_yes, "yes_ev"]
+        best_bet[only_yes] = "YES"
+
+        best_ev[only_no] = combined_df.loc[only_no, "no_ev"]
+        best_bet[only_no] = "NO"
+
+        if both.any():
+            yes_better = both & (combined_df["yes_ev"] > combined_df["no_ev"])
+            best_ev[both] = np.maximum(combined_df.loc[both, "yes_ev"], combined_df.loc[both, "no_ev"])
+            best_bet[yes_better] = "YES"
+            best_bet[both & ~yes_better] = "NO"
+
+        combined_df["best_ev"] = best_ev
+        combined_df["best_bet"] = best_bet
 
         fig = self._create_figure(yes_df, no_df)
         chart = self._create_chart(yes_df, no_df)
@@ -143,28 +163,30 @@ class EvYesVsNoAnalysis(Analysis):
         ax.legend(loc="upper left")
         ax.grid(True, alpha=0.3)
 
-        # Add annotations for key insights
-        yes_min_idx = yes_df["ev"].idxmin()
-        yes_min_price = yes_df.loc[yes_min_idx, "price"]
-        yes_min_ev = yes_df.loc[yes_min_idx, "ev"]
-        ax.annotate(
-            f"YES worst: {yes_min_ev:.1f} at {yes_min_price}c",
-            xy=(yes_min_price, yes_min_ev),
-            xytext=(yes_min_price + 15, yes_min_ev - 3),
-            fontsize=9,
-            arrowprops={"arrowstyle": "->", "color": "gray"},
-        )
+        # Add annotations for key insights when data is available
+        if not yes_df.empty:
+            yes_min_idx = yes_df["ev"].idxmin()
+            yes_min_price = yes_df.loc[yes_min_idx, "price"]
+            yes_min_ev = yes_df.loc[yes_min_idx, "ev"]
+            ax.annotate(
+                f"YES worst: {yes_min_ev:.1f} at {yes_min_price}c",
+                xy=(yes_min_price, yes_min_ev),
+                xytext=(yes_min_price + 15, yes_min_ev - 3),
+                fontsize=9,
+                arrowprops={"arrowstyle": "->", "color": "gray"},
+            )
 
-        no_max_idx = no_df["ev"].idxmax()
-        no_max_price = no_df.loc[no_max_idx, "price"]
-        no_max_ev = no_df.loc[no_max_idx, "ev"]
-        ax.annotate(
-            f"NO best: +{no_max_ev:.1f} at {no_max_price}c",
-            xy=(no_max_price, no_max_ev),
-            xytext=(no_max_price - 20, no_max_ev + 3),
-            fontsize=9,
-            arrowprops={"arrowstyle": "->", "color": "gray"},
-        )
+        if not no_df.empty:
+            no_max_idx = no_df["ev"].idxmax()
+            no_max_price = no_df.loc[no_max_idx, "price"]
+            no_max_ev = no_df.loc[no_max_idx, "ev"]
+            ax.annotate(
+                f"NO best: +{no_max_ev:.1f} at {no_max_price}c",
+                xy=(no_max_price, no_max_ev),
+                xytext=(no_max_price - 20, no_max_ev + 3),
+                fontsize=9,
+                arrowprops={"arrowstyle": "->", "color": "gray"},
+            )
 
         plt.tight_layout()
         return fig

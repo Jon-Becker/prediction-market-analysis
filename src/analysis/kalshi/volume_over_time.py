@@ -29,17 +29,19 @@ class VolumeOverTimeAnalysis(Analysis):
     def run(self) -> AnalysisOutput:
         """Execute the analysis and return outputs."""
         con = duckdb.connect()
-
-        df = con.execute(
-            f"""
-            SELECT
-                DATE_TRUNC('quarter', created_time) AS quarter,
-                SUM(count) AS volume_usd
-            FROM '{self.trades_dir}/*.parquet'
-            GROUP BY quarter
-            ORDER BY quarter
-            """
-        ).df()
+        try:
+            df = con.execute(
+                f"""
+                SELECT
+                    DATE_TRUNC('quarter', created_time) AS quarter,
+                    SUM(count) AS volume_usd
+                FROM '{self.trades_dir}/*.parquet'
+                GROUP BY quarter
+                ORDER BY quarter
+                """
+            ).df()
+        finally:
+            con.close()
 
         fig = self._create_figure(df)
         chart = self._create_chart(df)
@@ -50,8 +52,9 @@ class VolumeOverTimeAnalysis(Analysis):
         """Create the matplotlib figure."""
         fig, ax = plt.subplots(figsize=(12, 6))
         bars = ax.bar(df["quarter"], df["volume_usd"] / 1e6, width=80, color="#4C72B0")
-        bars[-1].set_hatch("//")
-        bars[-1].set_edgecolor((1, 1, 1, 0.3))
+        if len(bars) > 0:
+            bars[-1].set_hatch("//")
+            bars[-1].set_edgecolor((1, 1, 1, 0.3))
         labels = [f"${v / 1e3:.2f}B" if v > 999 else f"${v:.2f}M" for v in df["volume_usd"] / 1e6]
         ax.bar_label(
             bars,
