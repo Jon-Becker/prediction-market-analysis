@@ -32,54 +32,62 @@ class KalshiCalibrationDeviationOverTimeAnalysis(Analysis):
     def run(self) -> AnalysisOutput:
         """Execute the analysis and return outputs."""
         con = duckdb.connect()
+        try:
+            # Query all trades joined with resolved market outcomes
+            df = con.execute(
+                f"""
+                WITH resolved_markets AS (
+                    SELECT ticker, result
+                    FROM '{self.markets_dir}/*.parquet'
+                    WHERE result IN ('yes', 'no')
+                ),
+                trade_positions AS (
+                    -- Buyer side (taker)
+                    SELECT
+                        t.created_time,
+                        CASE
+                            WHEN t.taker_side = 'yes' THEN t.yes_price
+                            ELSE t.no_price
+                        END AS price,
+                        CASE
+                            WHEN t.taker_side = m.result THEN true
+                            ELSE false
+                        END AS won
+                    FROM '{self.trades_dir}/*.parquet' t
+                    INNER JOIN resolved_markets m ON t.ticker = m.ticker
+                    WHERE t.yes_price > 0 AND t.no_price > 0
 
-        # Query all trades joined with resolved market outcomes
-        df = con.execute(
-            f"""
-            WITH resolved_markets AS (
-                SELECT ticker, result
-                FROM '{self.markets_dir}/*.parquet'
-                WHERE result IN ('yes', 'no')
-            ),
-            trade_positions AS (
-                -- Buyer side (taker)
-                SELECT
-                    t.created_time,
-                    CASE
-                        WHEN t.taker_side = 'yes' THEN t.yes_price
-                        ELSE t.no_price
-                    END AS price,
-                    CASE
-                        WHEN t.taker_side = m.result THEN true
-                        ELSE false
-                    END AS won
-                FROM '{self.trades_dir}/*.parquet' t
-                INNER JOIN resolved_markets m ON t.ticker = m.ticker
-                WHERE t.yes_price > 0 AND t.no_price > 0
+                    UNION ALL
 
-                UNION ALL
+                    -- Seller side (counterparty)
+                    SELECT
+                        t.created_time,
+                        CASE
+                            WHEN t.taker_side = 'yes' THEN t.no_price
+                            ELSE t.yes_price
+                        END AS price,
+                        CASE
+                            WHEN t.taker_side != m.result THEN true
+                            ELSE false
+                        END AS won
+                    FROM '{self.trades_dir}/*.parquet' t
+                    INNER JOIN resolved_markets m ON t.ticker = m.ticker
+                    WHERE t.yes_price > 0 AND t.no_price > 0
+                )
+                SELECT created_time, price, won
+                FROM trade_positions
+                WHERE price >= 1 AND price <= 99
+                ORDER BY created_time
+                """
+            ).df()
+        finally:
+            con.close()
 
-                -- Seller side (counterparty)
-                SELECT
-                    t.created_time,
-                    CASE
-                        WHEN t.taker_side = 'yes' THEN t.no_price
-                        ELSE t.yes_price
-                    END AS price,
-                    CASE
-                        WHEN t.taker_side != m.result THEN true
-                        ELSE false
-                    END AS won
-                FROM '{self.trades_dir}/*.parquet' t
-                INNER JOIN resolved_markets m ON t.ticker = m.ticker
-                WHERE t.yes_price > 0 AND t.no_price > 0
-            )
-            SELECT created_time, price, won
-            FROM trade_positions
-            WHERE price >= 1 AND price <= 99
-            ORDER BY created_time
-            """
-        ).df()
+        if df.empty:
+            output_df = pd.DataFrame(columns=["date", "mean_absolute_deviation"])
+            fig = self._create_figure([], [])
+            chart = self._create_chart(output_df)
+            return AnalysisOutput(figure=fig, data=output_df, chart=chart)
 
         # Group by week and compute cumulative calibration deviation
         df["created_time"] = pd.to_datetime(df["created_time"], utc=True)

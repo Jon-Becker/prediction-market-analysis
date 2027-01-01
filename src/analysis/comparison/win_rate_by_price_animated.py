@@ -16,6 +16,11 @@ from src.common.analysis import Analysis, AnalysisOutput
 BLOCK_BUCKET_SIZE = 10800
 
 
+def _has_parquet_files(directory: Path) -> bool:
+    """Return True if directory exists and contains at least one parquet file."""
+    return directory.exists() and any(directory.glob("*.parquet"))
+
+
 class WinRateByPriceAnimatedAnalysis(Analysis):
     """Animated side-by-side visualization of calibration evolution on both platforms."""
 
@@ -131,9 +136,15 @@ class WinRateByPriceAnimatedAnalysis(Analysis):
                     latest = w
                 else:
                     break
-            return cumulative.get(latest, {}) if latest else {}
+            return cumulative.get(latest, {}) if latest is not None else {}
 
         def animate(frame_idx: int) -> tuple:
+            if not valid_weeks:
+                kalshi_line.set_data([], [])
+                poly_line.set_data([], [])
+                info_text.set_text("No data")
+                return poly_line, kalshi_line, info_text
+
             week_idx = min(frame_idx, len(valid_weeks) - 1)
             week = valid_weeks[week_idx]
 
@@ -170,12 +181,15 @@ class WinRateByPriceAnimatedAnalysis(Analysis):
             repeat=False,
         )
 
-        # Build output data from final week
+        # Build output data from final week using each platform's latest available snapshot
         output_rows = []
         if valid_weeks:
             final_week = valid_weeks[-1]
-            for platform, data in [("kalshi", kalshi_cumulative), ("polymarket", poly_cumulative)]:
-                week_data = data.get(final_week, {}).get("by_price", {})
+            for platform, data, sorted_weeks in [
+                ("kalshi", kalshi_cumulative, kalshi_weeks),
+                ("polymarket", poly_cumulative, poly_weeks),
+            ]:
+                week_data = get_latest_data(data, sorted_weeks, final_week).get("by_price", {})
                 for price, vals in week_data.items():
                     output_rows.append(
                         {
@@ -229,193 +243,207 @@ class WinRateByPriceAnimatedAnalysis(Analysis):
 
     def _load_kalshi_aggregates(self) -> pd.DataFrame:
         """Load Kalshi trades pre-aggregated by week and price."""
+        if not _has_parquet_files(self.kalshi_markets_dir) or not _has_parquet_files(self.kalshi_trades_dir):
+            return pd.DataFrame(columns=["week", "price", "total", "wins"])
+
         con = duckdb.connect()
+        try:
+            df = con.execute(
+                f"""
+                WITH resolved_markets AS (
+                    SELECT ticker, result
+                    FROM '{self.kalshi_markets_dir}/*.parquet'
+                    WHERE status = 'finalized'
+                      AND result IN ('yes', 'no')
+                ),
+                all_positions AS (
+                    -- Taker side
+                    SELECT
+                        DATE_TRUNC('day', t.created_time) AS week,
+                        CASE WHEN t.taker_side = 'yes' THEN t.yes_price ELSE t.no_price END AS price,
+                        CASE WHEN t.taker_side = m.result THEN 1 ELSE 0 END AS won
+                    FROM '{self.kalshi_trades_dir}/*.parquet' t
+                    INNER JOIN resolved_markets m ON t.ticker = m.ticker
 
-        df = con.execute(
-            f"""
-            WITH resolved_markets AS (
-                SELECT ticker, result
-                FROM '{self.kalshi_markets_dir}/*.parquet'
-                WHERE status = 'finalized'
-                  AND result IN ('yes', 'no')
-            ),
-            all_positions AS (
-                -- Taker side
-                SELECT
-                    DATE_TRUNC('day', t.created_time) AS week,
-                    CASE WHEN t.taker_side = 'yes' THEN t.yes_price ELSE t.no_price END AS price,
-                    CASE WHEN t.taker_side = m.result THEN 1 ELSE 0 END AS won
-                FROM '{self.kalshi_trades_dir}/*.parquet' t
-                INNER JOIN resolved_markets m ON t.ticker = m.ticker
+                    UNION ALL
 
-                UNION ALL
-
-                -- Maker side (counterparty)
-                SELECT
-                    DATE_TRUNC('day', t.created_time) AS week,
-                    CASE WHEN t.taker_side = 'yes' THEN t.no_price ELSE t.yes_price END AS price,
-                    CASE WHEN t.taker_side != m.result THEN 1 ELSE 0 END AS won
-                FROM '{self.kalshi_trades_dir}/*.parquet' t
-                INNER JOIN resolved_markets m ON t.ticker = m.ticker
-            )
-            SELECT week, price, COUNT(*) AS total, SUM(won) AS wins
-            FROM all_positions
-            WHERE price >= 1 AND price <= 99
-            GROUP BY week, price
-            ORDER BY week, price
-            """
-        ).df()
+                    -- Maker side (counterparty)
+                    SELECT
+                        DATE_TRUNC('day', t.created_time) AS week,
+                        CASE WHEN t.taker_side = 'yes' THEN t.no_price ELSE t.yes_price END AS price,
+                        CASE WHEN t.taker_side != m.result THEN 1 ELSE 0 END AS won
+                    FROM '{self.kalshi_trades_dir}/*.parquet' t
+                    INNER JOIN resolved_markets m ON t.ticker = m.ticker
+                )
+                SELECT week, price, COUNT(*) AS total, SUM(won) AS wins
+                FROM all_positions
+                WHERE price >= 1 AND price <= 99
+                GROUP BY week, price
+                ORDER BY week, price
+                """
+            ).df()
+        finally:
+            con.close()
 
         return df
 
     def _load_polymarket_aggregates(self) -> pd.DataFrame:
         """Load Polymarket trades pre-aggregated by week and price, including legacy trades."""
+        if (
+            not _has_parquet_files(self.polymarket_markets_dir)
+            or not _has_parquet_files(self.polymarket_trades_dir)
+            or not _has_parquet_files(self.polymarket_blocks_dir)
+        ):
+            return pd.DataFrame(columns=["week", "price", "total", "wins"])
+
         con = duckdb.connect()
+        try:
+            # Build CTF token_id -> won mapping
+            markets_df = con.execute(
+                f"""
+                SELECT id, clob_token_ids, outcome_prices, market_maker_address
+                FROM '{self.polymarket_markets_dir}/*.parquet'
+                WHERE closed = true
+                """
+            ).df()
 
-        # Build CTF token_id -> won mapping
-        markets_df = con.execute(
-            f"""
-            SELECT id, clob_token_ids, outcome_prices, market_maker_address
-            FROM '{self.polymarket_markets_dir}/*.parquet'
-            WHERE closed = true
-            """
-        ).df()
+            token_won: dict[str, bool] = {}
+            fpmm_resolution: dict[str, int] = {}
 
-        token_won: dict[str, bool] = {}
-        fpmm_resolution: dict[str, int] = {}
+            for _, row in markets_df.iterrows():
+                try:
+                    prices = json.loads(row["outcome_prices"]) if row["outcome_prices"] else None
+                    if not prices or len(prices) != 2:
+                        continue
+                    p0, p1 = float(prices[0]), float(prices[1])
 
-        for _, row in markets_df.iterrows():
-            try:
-                prices = json.loads(row["outcome_prices"]) if row["outcome_prices"] else None
-                if not prices or len(prices) != 2:
+                    winning_outcome = None
+                    if p0 > 0.99 and p1 < 0.01:
+                        winning_outcome = 0
+                    elif p0 < 0.01 and p1 > 0.99:
+                        winning_outcome = 1
+                    else:
+                        continue
+
+                    token_ids = json.loads(row["clob_token_ids"]) if row["clob_token_ids"] else None
+                    if token_ids and len(token_ids) == 2:
+                        token_won[token_ids[0]] = winning_outcome == 0
+                        token_won[token_ids[1]] = winning_outcome == 1
+
+                    fpmm_addr = row.get("market_maker_address")
+                    if isinstance(fpmm_addr, str) and fpmm_addr:
+                        fpmm_resolution[fpmm_addr.lower()] = winning_outcome
+
+                except (json.JSONDecodeError, ValueError, TypeError):
                     continue
-                p0, p1 = float(prices[0]), float(prices[1])
 
-                winning_outcome = None
-                if p0 > 0.99 and p1 < 0.01:
-                    winning_outcome = 0
-                elif p0 < 0.01 and p1 > 0.99:
-                    winning_outcome = 1
-                else:
-                    continue
+            # Register CTF token mapping
+            con.execute("CREATE TABLE token_resolution (token_id VARCHAR, won BOOLEAN)")
+            con.executemany("INSERT INTO token_resolution VALUES (?, ?)", list(token_won.items()))
 
-                token_ids = json.loads(row["clob_token_ids"]) if row["clob_token_ids"] else None
-                if token_ids and len(token_ids) == 2:
-                    token_won[token_ids[0]] = winning_outcome == 0
-                    token_won[token_ids[1]] = winning_outcome == 1
+            # Filter FPMM to USDC markets only
+            if self.collateral_lookup_path.exists():
+                with open(self.collateral_lookup_path) as f:
+                    collateral_lookup = json.load(f)
+                usdc_markets = {
+                    addr.lower() for addr, info in collateral_lookup.items() if info["collateral_symbol"] == "USDC"
+                }
+                fpmm_resolution = {k: v for k, v in fpmm_resolution.items() if k in usdc_markets}
 
-                fpmm_addr = row.get("market_maker_address")
-                if isinstance(fpmm_addr, str) and fpmm_addr:
-                    fpmm_resolution[fpmm_addr.lower()] = winning_outcome
+            con.execute("CREATE TABLE fpmm_resolution (fpmm_address VARCHAR, winning_outcome BIGINT)")
+            if fpmm_resolution:
+                con.executemany("INSERT INTO fpmm_resolution VALUES (?, ?)", list(fpmm_resolution.items()))
 
-            except (json.JSONDecodeError, ValueError, TypeError):
-                continue
-
-        # Register CTF token mapping
-        con.execute("CREATE TABLE token_resolution (token_id VARCHAR, won BOOLEAN)")
-        con.executemany("INSERT INTO token_resolution VALUES (?, ?)", list(token_won.items()))
-
-        # Filter FPMM to USDC markets only
-        if self.collateral_lookup_path.exists():
-            with open(self.collateral_lookup_path) as f:
-                collateral_lookup = json.load(f)
-            usdc_markets = {
-                addr.lower() for addr, info in collateral_lookup.items() if info["collateral_symbol"] == "USDC"
-            }
-            fpmm_resolution = {k: v for k, v in fpmm_resolution.items() if k in usdc_markets}
-
-        con.execute("CREATE TABLE fpmm_resolution (fpmm_address VARCHAR, winning_outcome BIGINT)")
-        if fpmm_resolution:
-            con.executemany("INSERT INTO fpmm_resolution VALUES (?, ?)", list(fpmm_resolution.items()))
-
-        # Create blocks lookup table
-        con.execute(
-            f"""
-            CREATE TABLE blocks AS
-            SELECT
-                block_number // {BLOCK_BUCKET_SIZE} AS bucket,
-                FIRST(timestamp::TIMESTAMP) AS timestamp
-            FROM '{self.polymarket_blocks_dir}/*.parquet'
-            GROUP BY block_number // {BLOCK_BUCKET_SIZE}
-            """
-        )
-
-        # CTF trades query
-        ctf_trades_query = f"""
-            -- Buyer side
-            SELECT
-                DATE_TRUNC('day', b.timestamp) AS week,
-                CASE
-                    WHEN t.maker_asset_id = '0' THEN ROUND(100.0 * t.maker_amount / t.taker_amount)
-                    ELSE ROUND(100.0 * t.taker_amount / t.maker_amount)
-                END AS price,
-                CASE WHEN tr.won THEN 1 ELSE 0 END AS won
-            FROM '{self.polymarket_trades_dir}/*.parquet' t
-            INNER JOIN token_resolution tr ON (
-                CASE WHEN t.maker_asset_id = '0' THEN t.taker_asset_id ELSE t.maker_asset_id END = tr.token_id
+            # Create blocks lookup table
+            con.execute(
+                f"""
+                CREATE TABLE blocks AS
+                SELECT
+                    block_number // {BLOCK_BUCKET_SIZE} AS bucket,
+                    FIRST(timestamp::TIMESTAMP) AS timestamp
+                FROM '{self.polymarket_blocks_dir}/*.parquet'
+                GROUP BY block_number // {BLOCK_BUCKET_SIZE}
+                """
             )
-            JOIN blocks b ON t.block_number // {BLOCK_BUCKET_SIZE} = b.bucket
-            WHERE t.taker_amount > 0 AND t.maker_amount > 0
 
-            UNION ALL
-
-            -- Seller side (counterparty)
-            SELECT
-                DATE_TRUNC('day', b.timestamp) AS week,
-                CASE
-                    WHEN t.maker_asset_id = '0' THEN ROUND(100.0 - 100.0 * t.maker_amount / t.taker_amount)
-                    ELSE ROUND(100.0 - 100.0 * t.taker_amount / t.maker_amount)
-                END AS price,
-                CASE WHEN NOT tr.won THEN 1 ELSE 0 END AS won
-            FROM '{self.polymarket_trades_dir}/*.parquet' t
-            INNER JOIN token_resolution tr ON (
-                CASE WHEN t.maker_asset_id = '0' THEN t.taker_asset_id ELSE t.maker_asset_id END = tr.token_id
-            )
-            JOIN blocks b ON t.block_number // {BLOCK_BUCKET_SIZE} = b.bucket
-            WHERE t.taker_amount > 0 AND t.maker_amount > 0
-        """
-
-        # Legacy FPMM trades query
-        legacy_trades_query = ""
-        if fpmm_resolution and self.polymarket_legacy_trades_dir.exists():
-            legacy_trades_query = f"""
-                UNION ALL
-
-                -- Legacy buyer side
+            # CTF trades query
+            ctf_trades_query = f"""
+                -- Buyer side
                 SELECT
                     DATE_TRUNC('day', b.timestamp) AS week,
-                    ROUND(100.0 * t.amount::DOUBLE / t.outcome_tokens::DOUBLE) AS price,
-                    CASE WHEN t.outcome_index = r.winning_outcome THEN 1 ELSE 0 END AS won
-                FROM '{self.polymarket_legacy_trades_dir}/*.parquet' t
-                INNER JOIN fpmm_resolution r ON LOWER(t.fpmm_address) = r.fpmm_address
+                    CASE
+                        WHEN t.maker_asset_id = '0' THEN ROUND(100.0 * t.maker_amount / t.taker_amount)
+                        ELSE ROUND(100.0 * t.taker_amount / t.maker_amount)
+                    END AS price,
+                    CASE WHEN tr.won THEN 1 ELSE 0 END AS won
+                FROM '{self.polymarket_trades_dir}/*.parquet' t
+                INNER JOIN token_resolution tr ON (
+                    CASE WHEN t.maker_asset_id = '0' THEN t.taker_asset_id ELSE t.maker_asset_id END = tr.token_id
+                )
                 JOIN blocks b ON t.block_number // {BLOCK_BUCKET_SIZE} = b.bucket
-                WHERE t.outcome_tokens::DOUBLE > 0
+                WHERE t.taker_amount > 0 AND t.maker_amount > 0
 
                 UNION ALL
 
-                -- Legacy seller side (counterparty)
+                -- Seller side (counterparty)
                 SELECT
                     DATE_TRUNC('day', b.timestamp) AS week,
-                    ROUND(100.0 - 100.0 * t.amount::DOUBLE / t.outcome_tokens::DOUBLE) AS price,
-                    CASE WHEN t.outcome_index != r.winning_outcome THEN 1 ELSE 0 END AS won
-                FROM '{self.polymarket_legacy_trades_dir}/*.parquet' t
-                INNER JOIN fpmm_resolution r ON LOWER(t.fpmm_address) = r.fpmm_address
+                    CASE
+                        WHEN t.maker_asset_id = '0' THEN ROUND(100.0 - 100.0 * t.maker_amount / t.taker_amount)
+                        ELSE ROUND(100.0 - 100.0 * t.taker_amount / t.maker_amount)
+                    END AS price,
+                    CASE WHEN NOT tr.won THEN 1 ELSE 0 END AS won
+                FROM '{self.polymarket_trades_dir}/*.parquet' t
+                INNER JOIN token_resolution tr ON (
+                    CASE WHEN t.maker_asset_id = '0' THEN t.taker_asset_id ELSE t.maker_asset_id END = tr.token_id
+                )
                 JOIN blocks b ON t.block_number // {BLOCK_BUCKET_SIZE} = b.bucket
-                WHERE t.outcome_tokens::DOUBLE > 0
+                WHERE t.taker_amount > 0 AND t.maker_amount > 0
             """
 
-        df = con.execute(
-            f"""
-            WITH trade_positions AS (
-                {ctf_trades_query}
-                {legacy_trades_query}
-            )
-            SELECT week, price, COUNT(*) AS total, SUM(won) AS wins
-            FROM trade_positions
-            WHERE price >= 1 AND price <= 99
-            GROUP BY week, price
-            ORDER BY week, price
-            """
-        ).df()
+            # Legacy FPMM trades query
+            legacy_trades_query = ""
+            if fpmm_resolution and _has_parquet_files(self.polymarket_legacy_trades_dir):
+                legacy_trades_query = f"""
+                    UNION ALL
+
+                    -- Legacy buyer side
+                    SELECT
+                        DATE_TRUNC('day', b.timestamp) AS week,
+                        ROUND(100.0 * t.amount::DOUBLE / t.outcome_tokens::DOUBLE) AS price,
+                        CASE WHEN t.outcome_index = r.winning_outcome THEN 1 ELSE 0 END AS won
+                    FROM '{self.polymarket_legacy_trades_dir}/*.parquet' t
+                    INNER JOIN fpmm_resolution r ON LOWER(t.fpmm_address) = r.fpmm_address
+                    JOIN blocks b ON t.block_number // {BLOCK_BUCKET_SIZE} = b.bucket
+                    WHERE t.outcome_tokens::DOUBLE > 0
+
+                    UNION ALL
+
+                    -- Legacy seller side (counterparty)
+                    SELECT
+                        DATE_TRUNC('day', b.timestamp) AS week,
+                        ROUND(100.0 - 100.0 * t.amount::DOUBLE / t.outcome_tokens::DOUBLE) AS price,
+                        CASE WHEN t.outcome_index != r.winning_outcome THEN 1 ELSE 0 END AS won
+                    FROM '{self.polymarket_legacy_trades_dir}/*.parquet' t
+                    INNER JOIN fpmm_resolution r ON LOWER(t.fpmm_address) = r.fpmm_address
+                    JOIN blocks b ON t.block_number // {BLOCK_BUCKET_SIZE} = b.bucket
+                    WHERE t.outcome_tokens::DOUBLE > 0
+                """
+
+            df = con.execute(
+                f"""
+                WITH trade_positions AS (
+                    {ctf_trades_query}
+                    {legacy_trades_query}
+                )
+                SELECT week, price, COUNT(*) AS total, SUM(won) AS wins
+                FROM trade_positions
+                WHERE price >= 1 AND price <= 99
+                GROUP BY week, price
+                ORDER BY week, price
+                """
+            ).df()
+        finally:
+            con.close()
 
         return df

@@ -29,34 +29,36 @@ class MetaStatsAnalysis(Analysis):
     def run(self) -> AnalysisOutput:
         """Execute the analysis and return outputs."""
         con = duckdb.connect()
+        try:
+            # Trade statistics
+            trade_stats = con.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS num_trades,
+                    SUM(count) AS total_volume,
+                    COUNT(DISTINCT ticker) AS num_tickers
+                FROM '{self.trades_dir}/*.parquet'
+                """
+            ).fetchone()
 
-        # Trade statistics
-        trade_stats = con.execute(
-            f"""
-            SELECT
-                COUNT(*) AS num_trades,
-                SUM(count) AS total_volume,
-                COUNT(DISTINCT ticker) AS num_tickers
-            FROM '{self.trades_dir}/*.parquet'
-            """
-        ).fetchone()
+            num_trades = trade_stats[0]
+            total_volume = trade_stats[1] or 0
+            num_tickers_from_trades = trade_stats[2]
 
-        num_trades = trade_stats[0]
-        total_volume = trade_stats[1]
-        num_tickers_from_trades = trade_stats[2]
+            # Market statistics
+            market_stats = con.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS num_markets,
+                    COUNT(DISTINCT event_ticker) AS num_events
+                FROM '{self.markets_dir}/*.parquet'
+                """
+            ).fetchone()
 
-        # Market statistics
-        market_stats = con.execute(
-            f"""
-            SELECT
-                COUNT(*) AS num_markets,
-                COUNT(DISTINCT event_ticker) AS num_events
-            FROM '{self.markets_dir}/*.parquet'
-            """
-        ).fetchone()
-
-        num_markets = market_stats[0]
-        num_events = market_stats[1]
+            num_markets = market_stats[0]
+            num_events = market_stats[1]
+        finally:
+            con.close()
 
         # Build DataFrame with statistics
         df = pd.DataFrame(

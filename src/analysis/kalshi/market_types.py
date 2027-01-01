@@ -100,6 +100,9 @@ class MarketTypesAnalysis(Analysis):
         group_totals = df_raw.groupby("group")["total_volume"].sum().sort_values(ascending=False)
 
         for group_name, group_vol in group_totals.items():
+            if group_vol <= 0:
+                continue
+
             df_group = df_raw[df_raw["group"] == group_name]
 
             # Get mid-categories for this group
@@ -107,8 +110,8 @@ class MarketTypesAnalysis(Analysis):
 
             children = []
             for mid_name, mid_vol in mid_totals.items():
-                # Skip if below threshold
-                if mid_vol / group_vol < min_pct:
+                # Skip zero-volume or below-threshold mid-categories
+                if mid_vol <= 0 or mid_vol / group_vol < min_pct:
                     continue
 
                 df_mid = df_group[df_group["mid_category"] == mid_name]
@@ -118,8 +121,8 @@ class MarketTypesAnalysis(Analysis):
 
                 sub_children = []
                 for sub_name, sub_vol in sub_totals.items():
-                    # Skip if below threshold
-                    if sub_vol / mid_vol < min_pct:
+                    # Skip zero-volume or below-threshold subcategories
+                    if sub_vol <= 0 or sub_vol / mid_vol < min_pct:
                         continue
                     sub_children.append({"name": sub_name, "value": int(sub_vol)})
 
@@ -193,7 +196,15 @@ class MarketTypesAnalysis(Analysis):
                     )
 
         df_treemap = pd.DataFrame(treemap_data)
-        df_treemap = df_treemap.sort_values("volume", ascending=False)
+        if not df_treemap.empty:
+            df_treemap = df_treemap[df_treemap["volume"] > 0].sort_values("volume", ascending=False)
+
+        if df_treemap.empty:
+            fig, ax = plt.subplots(figsize=(16, 10))
+            ax.axis("off")
+            ax.set_title("Market Types by Volume", fontsize=14, fontweight="bold")
+            plt.tight_layout()
+            return fig
 
         # Create colors for each category based on group
         def get_shade(base_color: str, idx: int, total: int) -> tuple:
